@@ -16,7 +16,9 @@ import (
 	"google.golang.org/grpc"
 
 	"pixfake/wallet/internal/automatic"
+	"pixfake/wallet/internal/channel"
 	"pixfake/wallet/internal/cob"
+	"pixfake/wallet/internal/customer"
 	"pixfake/wallet/internal/grpcapi"
 	"pixfake/wallet/internal/jws"
 	"pixfake/wallet/internal/ledger"
@@ -33,6 +35,11 @@ import (
 
 func main() {
 	cfg := config.Load()
+	clients, err := channel.Setup(cfg)
+	if err != nil {
+		slog.Error("channel", "err", err)
+		os.Exit(1)
+	}
 	log, shutdown, err := telemetry.Setup(context.Background(), "wallet-api", cfg.OTLP)
 	if err != nil {
 		slog.Error("telemetry", "err", err)
@@ -73,9 +80,9 @@ func main() {
 		os.Exit(1)
 	}
 	accounts := ledger.New(pool)
-	dict := pix.NewDictClient(cfg.DictBaseURL, cfg.ISPB)
+	dict := pix.NewDictClient(cfg.DictBaseURL, cfg.ISPB, clients.Dict...)
 	keys := pixkey.New(accounts, dict, pixkey.NewPostgres(pool), cfg.ISPB)
-	payments := payment.New(accounts, keys, dict, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB), payment.NewPostgres(pool), cfg.ISPB).WithCity(cfg.QRCity).
+	payments := payment.New(accounts, keys, dict, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB, clients.SPI...), payment.NewPostgres(pool), cfg.ISPB).WithCity(cfg.QRCity).
 		WithCharges(pix.NewLocationClient(cfg.QRLocationScheme)).WithMunicipality(cfg.PayerMunicipality).
 		WithWithdrawalLimits(cfg.WithdrawalDayLimitCents, cfg.WithdrawalNightLimitCents)
 	signer, err := newSigner(cfg.QRSigningKeyFile, cfg.QRLocationScheme+"://"+cfg.PublicHost+"/qr/v2/jwks")
@@ -86,10 +93,10 @@ func main() {
 	charges := cob.New(accounts, keys, payments, cob.NewPostgres(pool), signer, cfg.PublicHost, cfg.QRCity).
 		WithPastDue(cfg.CobVAllowPastDue).WithISPB(cfg.ISPB)
 	payments.WithOwnCharges(charges)
-	recurrences := automatic.NewReceiver(accounts, payments, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB), automatic.NewPostgres(pool),
+	recurrences := automatic.NewReceiver(accounts, payments, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB, clients.SPI...), automatic.NewPostgres(pool),
 		cfg.ISPB).WithAllowToday(cfg.ScheduleAllowToday)
 	schedules := schedule.New(accounts, schedule.NewPostgres(pool)).WithAllowToday(cfg.ScheduleAllowToday)
-	auto := automatic.New(accounts, schedules, payments, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB),
+	auto := automatic.New(accounts, schedules, payments, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB, clients.SPI...),
 		automatic.NewPostgres(pool), cfg.ISPB).WithCity(cfg.PayerMunicipality).
 		WithLocations(pix.NewLocationClient(cfg.QRLocationScheme))
 	payments.WithRecurrences(auto)
@@ -105,7 +112,8 @@ func main() {
 		}
 	}()
 
-	srv := grpcapi.New(accounts, keys, payments, grpc.StatsHandler(otelgrpc.NewServerHandler()))
+	customers := customer.New(customer.NewPostgres(pool))
+	srv := grpcapi.New(accounts, keys, payments, grpc.StatsHandler(otelgrpc.NewServerHandler()), grpcapi.Authorization(customers, cfg.RequireActor))
 	grpcapi.RegisterContests(srv, med.New(dict, accounts, payments, med.NewPostgres(pool), med.Contact{Email: cfg.MEDContactEmail, Phone: cfg.MEDContactPhone}))
 	grpcapi.RegisterSchedules(srv, schedules)
 	grpcapi.RegisterAutomatic(srv, auto)

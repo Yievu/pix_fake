@@ -9,7 +9,7 @@ flowchart LR
     P3 --> P4["4. MED<br/>Done"]
     P4 --> P5["5. Pix Offline<br/>Later"]
     P5 --> P6["6. More Pix products<br/>Done"]
-    P6 --> P7["7. Security testing<br/>Planned"]
+    P6 --> P7["7. Security testing<br/>In progress"]
     P7 --> P8["8. Real security<br/>Planned"]
     P8 --> P9["9. Key claims<br/>Planned"]
     P9 --> P10["10. API Pix completion<br/>In progress"]
@@ -47,7 +47,7 @@ flowchart LR
 | 4 | MED: infraction reports, refunds, funds recovery | Done |
 | 5 | Pix Offline: paying with no internet | Later (no spec yet) |
 | 6 | More Pix products: BR Code, charges, Pix Automático... | Done (Pix Automático as the payer's participant; the receiver's journey 1 is already in phase 10) |
-| 7 | Security testing: attack plan against the wallet and mocks | Planned |
+| 7 | Security testing: attack plan against the wallet and mocks | In progress (waves 1 to 4 done) |
 | 8 | Real security: mTLS, ICP-Brasil, XML signatures, wallet auth | Planned |
 | 9 | Key claims and portability in the DICT | Planned |
 | 10 | API Pix completion: webhooks and devolutions | In progress (Pix Automático as the receiver, journey 1, is done) |
@@ -173,11 +173,11 @@ executed yet. Given the simplified security (no mTLS, no XML signatures), the po
 that, but to check that object-level authorization, the JWS/`jku` verification, the SSRF hardening, the
 withdrawal limits and the charge-settlement races hold up.
 
-- [ ] Wave 1 (high): BOLA/IDOR (gRPC and API Pix), QR forgery via JWS (`jku`), SSRF, participant spoofing (SPI/DICT)
-- [ ] Wave 2 (high/medium): settlement races, withdrawal/change limits, double-spend, Pix Automático and Scheduled
-- [ ] Wave 3 (medium): input validation and fuzzing, DoS/rate limiting, information disclosure, MED abuse
-- [ ] Wave 4 (low/verify): SQLi (queries are parameterized — confirm), CORS and security headers
-- [ ] Turn each confirmed finding into a `docs/reviews/` item (severity, file:line, repro, fix)
+- [x] Wave 1 (high): BOLA/IDOR (gRPC and API Pix), QR forgery via JWS (`jku`), SSRF, participant spoofing (SPI/DICT); one step (a forged `pacs.002`) is left for a later wave
+- [x] Wave 2 (high/medium): settlement races, withdrawal/change limits, double-spend, Pix Automático and Scheduled; findings in `docs/reviews/2026-12-14-phase-7-wave-2.md`
+- [x] Wave 3 (medium): input validation and fuzzing, DoS/rate limiting, information disclosure, MED abuse; findings in `docs/reviews/2026-12-14-phase-7-wave-3.md`
+- [x] Wave 4 (low/verify): SQLi (queries are parameterized — confirm), CORS and security headers; findings in `docs/reviews/2026-12-15-phase-7-wave-4.md`
+- [ ] Turn each confirmed finding into a `docs/reviews/` item (severity, file:line, repro, fix); done for waves 1 to 4
 
 ## Phase 8: Real security (planned)
 
@@ -189,7 +189,8 @@ a local-dev switch that still runs without certificates.
 - [ ] ICP-Brasil certificate chain validation (the real trust anchor): **moved to phase 32**, with a simulated chain
 - [ ] XML digital signatures (XMLDSig) on the DICT and SPI messages: **moved to phase 32**
 - [ ] OAuth 2.0 over mTLS on the API Pix, replacing the `X-Account-Id` stand-in (on the chain and tools of phase 32)
-- [ ] Real authentication and object-level authorization in the wallet (closes the BOLA findings of phase 7)
+- [x] Fixes of the findings that need no identity: H1, H2, G5, K1, J4, C1 and J3; see `docs/reviews/2026-12-15-phase-8-independent-fixes.md`
+- [ ] Real authentication and object-level authorization in the wallet (closes the BOLA findings of phase 7: A1 to A5, L1), after phase 27
 - [ ] A local-dev switch to keep `make up`/`make sim` working without certificates (phase 32 builds it: `PKI_MODE=off`)
 
 ## Phase 9: Key claims and portability (planned)
@@ -521,21 +522,21 @@ The wallet has accounts that carry the holder (`holder_name`, `tax_id` in `accou
 person with two accounts, no joint account and no company with people allowed to act for it. Phase 8 needs this to say
 who is authenticated and what they may do, so it comes first.
 
-- [ ] **27.1 [judgment] Model.** Decide: `customers` (a person or a company), `accounts` owned by one or more customers
+- [x] **27.1 [judgment] Model.** Decide: `customers` (a person or a company), `accounts` owned by one or more customers
   (joint), and `access` (who may act on an account and with what role: owner, delegate with limits, read only). Keys
   stay tied to an account. Write the decision and what happens to the existing rows in `docs/architecture.md`. Done
   when: the migration path from the current table is written, with the rollback.
-- [ ] **27.2 Migration.** New tables, existing accounts become one customer each with an `owner` access, the old
+- [x] **27.2 Migration.** New tables, existing accounts become one customer each with an `owner` access, the old
   columns stay until 27.4. Done when: a PostgreSQL test migrates a database filled with the old shape and every account
   has exactly one customer and one owner access.
-- [ ] **27.3 Module.** A `customer` module (own repository, no access to other modules' tables) with create, read,
+- [x] **27.3 Module.** A `customer` module (own repository, no access to other modules' tables) with create, read,
   link account, grant and revoke access. The ledger reads the holder through it. Done when: unit and PostgreSQL tests,
   including a joint account and a delegate.
-- [ ] **27.4 Use it.** `ResolveKey` and the statement show the holder from the customer, the seed creates customers
+- [ ] **27.4 Use it.** *Partly done: the seed creates the customers, a joint account, a company and a delegate, and an end-to-end test pays from and to the joint account. Not done: `ResolveKey` and the statement still read the holder from the account's own columns, which stay until a later migration drops them.* `ResolveKey` and the statement show the holder from the customer, the seed creates customers
   and a joint account and a company, and the old columns are dropped in a later migration. Done when: all existing
   tests pass without edits to their expectations (if one needs an edit, the PR says why), and an end-to-end test pays
   from and to a joint account.
-- [ ] **27.5 Authorization hook.** One function `Authorize(ctx, actor, account, action)` in the module, returning
+- [x] **27.5 Authorization hook.** *Done as a gRPC interceptor (`grpcapi.Authorization`) that covers the 19 RPCs with an `account_id`; the 8 without one are phase 8's. Off until `WALLET_REQUIRE_ACTOR=true`.* One function `Authorize(ctx, actor, account, action)` in the module, returning
   allow or deny from the `access` table, called by every gRPC handler that takes an `account_id` (the handlers listed
   in `wallet/internal/grpcapi`). No authentication yet: the actor still comes from the stand-in. Done when: every
   handler has a test of an actor without access being refused, which phase 8 and the BOLA tests of phase 7 reuse.
@@ -687,13 +688,13 @@ like `mock/dict` and `mock/spi`. Those two consult it **over HTTP** (the ARQ-lik
 says), the way `mock/spi` already calls the DICT: no shared database, no shared code. The wallet reaches it the same way,
 as any participant does, to send its certificates and to read the Bacen's.
 
-- [ ] **32.1 Profile document.** Write `docs/security/pki-profile.md` from the table above: for each certificate type,
+- [x] **32.1 Profile document.** Write `docs/security/pki-profile.md` from the table above: for each certificate type,
   the subject, key, usages (`CERTPIC`: client authentication; `CERTPIA`: digital signature, no `DataEncipherment`;
   `CERTQRC`: server authentication; the Bacen's channel certificate: server authentication), policy OID, validity, the
   environment letter and what the simulation changes. Also find, in the SPI catalog and XSDs under `mock/spi/docs/`, the
   `admi.002` reason for a failed signature, and in the DICT `openapi.json` the error for one, and write both. Done
   when: every later step cites a row of this file, and the two error answers are recorded.
-- [ ] **32.2 The `pki` tool.** A standalone Go program in `pki/`, standard library only, no network, nothing imports it:
+- [x] **32.2 The `pki` tool.** A standalone Go program in `pki/`, standard library only, no network, nothing imports it:
   `pki init` (a simulated root and an "AC Exemplo" intermediate with `OU=CSPB-0`), `pki csr` (the participant makes a
   **new** RSA 2048 key, exponent 65537, and a PKCS#10 request; the key never leaves it), `pki sign` (the authority
   issues from a request, refusing a reused public key), `pki issue` (both in one, for the seed:
@@ -703,33 +704,33 @@ as any participant does, to send its certificates and to read the Bacen's.
   `x509.Verify`, each type against its chain and usage, a `pic` cannot be used as a `pia`, a reused key and a reused CSR
   are refused, and the deliberately bad ones (expired, not yet valid, wrong usage, wrong chain) fail for the stated
   reason.
-- [ ] **32.3 `mock/sta`: the skeleton.** `mock/sta/` like the other mocks: Go, `net/http`, PostgreSQL, its own `docs/`
+- [x] **32.3 `mock/sta`: the skeleton.** `mock/sta/` like the other mocks: Go, `net/http`, PostgreSQL, its own `docs/`
   (with the manual versions of the table above), seed, control API (reset, faults), `/healthz`, telemetry, Dockerfile,
   a service in `docker-compose.yml` and a line in `make setup`, `make reset` and `make check`. The injected `now`. It
   reads the simulated root from config (`PKI_ROOT` path) and takes an environment letter (`STA_ENV=p|t`). Done when: it
   starts under `make setup`, `make reset` empties it, and the README says what it stands in for (the STA, the ARQ files,
   the SPB-Web SPI module) and what it does not.
-- [ ] **32.3a `mock/sta`: upload.** The STA's file transfer by file code (`CPIC`, `CPIA`, `CQRC`), applying the rules:
+- [x] **32.3a `mock/sta`: upload.** The STA's file transfer by file code (`CPIC`, `CPIA`, `CQRC`), applying the rules:
   PEM; no chain; no private key; valid chain, key usage and subject for the code; environment letter equal to the
   instance's; duplicate public key refused. The answer carries the manual's states ("Arquivo aceito" / "Certificado
   digital aceito e ativado" / a rejection with the reason). Stored with: CA, serial, institution (ISPB), validity,
   status, public key (Vol. I 4.4.9). Done when: a test per rule, accepted and rejected, and the stored fields.
-- [ ] **32.3b `mock/sta`: activation and deactivation.** A certificate is accepted, then **activated** after a
+- [x] **32.3b `mock/sta`: activation and deactivation.** A certificate is accepted, then **activated** after a
   configurable delay (default `0`; the documented real value is `7d`), several can be active per participant and per
   purpose, and every certificate is deactivated automatically **24 hours before `NotAfter`**; a CRL file (`pki crl`)
   read by the same sweep deactivates the revoked. All on the injected `now`, in a sweep like the other services'.
   Done when: tests with a fake clock for the delay, two active at once, the 24-hour rule, the CRL, and a sweep run
   twice changing nothing.
-- [ ] **32.3c `mock/sta`: published files.** The ARQ-like reads: the active certificates per participant, the
+- [x] **32.3c `mock/sta`: published files.** The ARQ-like reads: the active certificates per participant, the
   simulated Bacen's own, and the QR code site certificates (`/api/v1/download/pub/cert/certqrc.zip`, `-h` on the
   homologation instance), each with `ETag` and `Last-Modified` and a `304` when nothing changed. Done when: tests for
   each file's content, only active ones appearing, and the conditional request.
-- [ ] **32.3d `mock/sta`: the SPB-Web operations.** The allowed IP list per participant (add, remove, list); the
+- [x] **32.3d `mock/sta`: the SPB-Web operations.** The allowed IP list per participant (add, remove, list); the
   deactivation **proposal** (a proponent, an optional justification up to 1000 characters) that an operator with the
   "Confirmação" role approves or rejects, a proponent being unable to confirm their own; and the audit log of all of it
   (certificate and connection kinds). Done when: tests for both roles, the self-confirmation refused, the log, and an
   approved proposal turning the certificate inactive on the next published file.
-- [ ] **32.4 mTLS in `mock/dict` and `mock/spi`.** Serve TLS 1.2 or later with a required client certificate, checked
+- [x] **32.4 mTLS in `mock/dict` and `mock/spi`.** Serve TLS 1.2 or later with a required client certificate, checked
   against the simulated chain and the active `CERTPIC` list read from `mock/sta` (`32.3c`), with at least the suite above. The
   caller's ISPB comes from the certificate's `OU=ISPB-...`; a different ISPB in `X-Participant-ISPB` or in the path
   `{ispb}` is `403` (the spoofing of phase 7 stops working). The IP list of `mock/sta` is enforced. `/healthz` and the
@@ -737,14 +738,14 @@ as any participant does, to send its certificates and to read the Bacen's.
   The simulated banks inside `mock/spi` get their own certificates from the seed. Done when: tests for no certificate,
   wrong chain, wrong purpose, expired, deactivated, wrong environment letter, ISPB mismatch and IP not allowed, and
   `PKI_MODE=off` unchanged.
-- [ ] **32.5 Exclusive c14n, from scratch.** In `mock/spi/internal/xmldsig`: the Exclusive XML Canonicalization
+- [x] **32.5 Exclusive c14n, from scratch.** In `mock/spi/internal/xmldsig`: the Exclusive XML Canonicalization
   (`xml-exc-c14n#`, without comments) for the subset of XML the Pix messages use, with the standard library only.
   Hint for a smaller model: `encoding/xml`'s `Decoder.RawToken` keeps the prefixes and the namespace declarations that
   `Token` resolves away, and the work is the namespace rendering rules (only the visibly used ones are emitted), the
   attribute order, the escaping and the line-end rules. Done when: tests with the examples of the W3C Exclusive XML
   Canonicalization specification (typed in as fixtures, with their source section), the manual's example message, and a
   fuzz test (never panics; canonicalizing twice gives the same bytes).
-- [ ] **32.6 Sign and verify, from scratch.** Same package: the `Signature` element builder and the verifier for the two
+- [x] **32.6 Sign and verify, from scratch.** Same package: the `Signature` element builder and the verifier for the two
   layouts (SPI with three references, DICT with two), the enveloped-signature transform, SHA-256, RSA-SHA256 (PKCS#1
   v1.5), `KeyInfo` with issuer and serial, and the verification steps of Vol. II 3.3 in that order (digests first). Done
   when: tests sign and verify the manual's example `pacs.008`; reject it after any one changed byte, a removed
@@ -770,7 +771,7 @@ as any participant does, to send its certificates and to read the Bacen's.
   the MED and the reconciliation calls. Done when: the failure tests of 32.7 and the e2e flows (keys, MED,
   reconciliation) green with signatures on, and a test that a key lookup without a signature is accepted while any
   other request without one is refused.
-- [ ] **32.9 The wallet's client side.** The HTTP clients of the wallet present its `CERTPIC` and check the server as
+- [x] **32.9 The wallet's client side.** The HTTP clients of the wallet present its `CERTPIC` and check the server as
   the manual says: the chain, the expected host name from config, not expired, accepting **more than one** active Bacen
   certificate. Keys and certificates come from files (paths in config) and are reloaded without a restart when a file
   changes. An ops command `cmd/certs` shows what the wallet holds, when each expires, and what `mock/sta` says about it.
