@@ -67,7 +67,7 @@ flowchart LR
 | 24 | Payer risk signals: fraud markers, statistics, velocity | Planned |
 | 25 | Time control and a scenario library | Planned |
 | 26 | API Pix conformance to the official OpenAPI, and a client kit | Planned |
-| 27 | Customers and accounts model (before phase 8) | In progress (27.1 to 27.3 and 27.5 done; 27.4 partly) |
+| 27 | Customers and accounts model (before phase 8) | Done |
 | 28 | Back office: MED queue and operations | Planned |
 | 29 | Data lifecycle (LGPD): retention, export, anonymization | Planned |
 | 30 | Performance baseline | Planned |
@@ -517,7 +517,7 @@ the wallet against it. After phase 10, so webhooks and devolutions are in the ch
   with `curl` and `grpcurl` for each flow of the integration guide), kept running by a CI job that runs them against
   `make up`. Done when: the job is green and a broken example fails it.
 
-## Phase 27: Customers and accounts model (in progress)
+## Phase 27: Customers and accounts model (done)
 
 The wallet has accounts that carry the holder (`holder_name`, `tax_id` in `accounts`). There is no customer, so no one
 person with two accounts, no joint account and no company with people allowed to act for it. Phase 8 needs this to say
