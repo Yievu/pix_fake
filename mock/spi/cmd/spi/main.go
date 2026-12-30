@@ -3,12 +3,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -45,6 +47,10 @@ func main() {
 	}
 }
 
+// jwsCerts are the names scripts/pki-seed.sh gives the certificates that sign charge payloads. An indirect participant
+// needs its own: it signs them, though its messages are signed by the one that settles for it.
+var jwsCerts = map[string]string{"99000001": "wallet-jws", "99000002": "alfa-jws", "99000003": "beta-jws", "99000004": "gama-jws"}
+
 func run(cfg config.Config, log *slog.Logger) error {
 	if err := charge.CheckBase(cfg.PublicURL); err != nil {
 		return fmt.Errorf("SPI_PUBLIC_URL does not fit in a dynamic QR code: %w", err)
@@ -80,6 +86,23 @@ func run(cfg config.Config, log *slog.Logger) error {
 		return errors.Join(charges.OnRejected(ctx, p), auto.OnRejected(ctx, p))
 	}
 	svc.SetHandler(proc)
+	var guard *pki.Guard
+	var rotation *pki.Rotation
+	signingFaults := &pki.Faults{}
+	if cfg.PKIMode {
+		g, err := pki.New(pki.Config{Root: cfg.PKIRoot, Intermediate: cfg.PKIInter, ServerCert: cfg.PKIServerCert,
+			ServerKey: cfg.PKIServerKey, STAURL: cfg.STAURL, STAToken: cfg.STAToken, Env: cfg.STAEnv,
+			Refresh: cfg.PKIRefresh, MinRefresh: cfg.PKIMinRefresh})
+		if err != nil {
+			return err
+		}
+		guard = g
+		proc.Verify = guard.VerifyMessage
+		charges.WithCertificates(pki.Chains(cfg.PKISimDir, jwsCerts))
+		rotation = &pki.Rotation{STAURL: cfg.STAURL, NextCert: filepath.Join(cfg.PKISimDir, "certs", "bc-sign-next.pem")}
+		svc.Sign = pki.Signers(cfg.PKISimDir, map[string]string{pix.SPIISPB: "bc-sign", "99000002": "alfa-pia", "99000003": "beta-pia"}, rotation, signingFaults, pix.SPIISPB)
+		svc.Seal = func(body []byte) ([]byte, error) { return svc.Sign(pix.SPIISPB, body) }
+	}
 	go proc.RunExpiry(ctx, min(time.Second, cfg.Timeout/2))
 	go auto.RunPayer(ctx, time.Second)
 	if cfg.DICTURL != "" {
@@ -95,12 +118,20 @@ func run(cfg config.Config, log *slog.Logger) error {
 		}
 	})
 	faults := &fault.Set{}
-	api := httpapi.New(svc, log, pool.Ping).WithParticipants(participants.Known).WithFaults(faults).WithSites(auto.Public(charges.Public()))
+	api := httpapi.New(svc, log, pool.Ping).WithParticipants(participants.Connected).WithFaults(faults).WithSites(auto.Public(charges.Public()))
 	if cfg.Control {
 		ctl := control.New(svc, repo, participants, faults)
 		ctl.Charges = charges.Control()
 		ctl.Automatic = auto.Control()
-		api.WithControl(ctl.Handler())
+		handler := ctl.Handler()
+		if rotation != nil {
+			mux := http.NewServeMux()
+			mux.Handle("/mock/signing", rotation)
+			mux.Handle("/mock/signing-faults", signingFaults)
+			mux.Handle("/mock/", handler)
+			handler = mux
+		}
+		api.WithControl(handler)
 	}
 	srv := &http.Server{
 		Addr:              cfg.Addr,
@@ -112,14 +143,8 @@ func run(cfg config.Config, log *slog.Logger) error {
 		IdleTimeout:  60 * time.Second,
 	}
 	servers := []*http.Server{srv}
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	if cfg.PKIMode {
-		guard, err := pki.New(pki.Config{Root: cfg.PKIRoot, Intermediate: cfg.PKIInter, ServerCert: cfg.PKIServerCert,
-			ServerKey: cfg.PKIServerKey, STAURL: cfg.STAURL, STAToken: cfg.STAToken, Env: cfg.STAEnv,
-			Refresh: cfg.PKIRefresh, MinRefresh: cfg.PKIMinRefresh})
-		if err != nil {
-			return err
-		}
 		api.WithAuth(guard)
 		srv.Handler = telemetry.Handler(api.APIHandler(), "spi-mock")
 		srv.TLSConfig = guard.TLSConfig()
@@ -146,6 +171,28 @@ func run(cfg config.Config, log *slog.Logger) error {
 		go func() {
 			log.Info("SPI mock admin listening", "addr", cfg.AdminAddr)
 			errCh <- admin.ListenAndServe()
+		}()
+	}
+
+	if cfg.PKIMode && cfg.QRAddr != "" {
+		// payers have no client certificate, so the locations are a site of their own, not the mTLS port
+		pair, err := tls.LoadX509KeyPair(cfg.QRCert, cfg.QRKey)
+		if err != nil {
+			return fmt.Errorf("the certificate of the QR code site: %w", err)
+		}
+		site := &http.Server{
+			Addr:              cfg.QRAddr,
+			Handler:           telemetry.Handler(api.SiteHandler(), "spi-mock"),
+			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}},
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		servers = append(servers, site)
+		go func() {
+			log.Info("SPI mock QR code site listening", "addr", cfg.QRAddr)
+			errCh <- site.ListenAndServeTLS("", "")
 		}()
 	}
 

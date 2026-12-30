@@ -2,16 +2,20 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 	"io"
 	"log/slog"
 	"net/http"
 	"time"
 
+	"pixfake/mock/dict/internal/clock"
 	"pixfake/mock/dict/internal/dict"
 	"pixfake/mock/dict/internal/fault"
 )
@@ -25,14 +29,19 @@ const (
 	maxBodyBytes = 1 << 20
 )
 
+var badSignature, _ = otel.Meter("pixfake/mock/dict/httpapi").Int64Counter("signature.refused",
+	metric.WithDescription("requests refused for their signature"))
+
 type Server struct {
 	svc    *dict.Service
+	claims *dict.ClaimService
 	log    *slog.Logger
 	health func(context.Context) error
 	now    func() time.Time
 	faults *fault.Set
 	extra  http.Handler // the control API, mounted under /mock/
 	auth   Authenticator
+	sig    Signatures
 }
 
 type Authenticator interface {
@@ -44,9 +53,20 @@ func (s *Server) WithAuth(a Authenticator) *Server {
 	return s
 }
 
+// Signatures checks what a participant signed and signs what the DICT answers.
+type Signatures interface {
+	VerifyMessage(ispb string, doc []byte) error
+	SignResponse(doc []byte) ([]byte, error)
+}
+
+func (s *Server) WithSignatures(sig Signatures) *Server {
+	s.sig = sig
+	return s
+}
+
 // New creates the server. health is called on GET /healthz (it may be nil).
 func New(svc *dict.Service, log *slog.Logger, health func(context.Context) error) *Server {
-	return &Server{svc: svc, log: log, health: health, now: time.Now}
+	return &Server{svc: svc, log: log, health: health, now: clock.Now}
 }
 
 // WithFaults makes the API apply the fault rules (429, 503, delays) that a test adds through the control API.
@@ -121,6 +141,16 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET "+BasePath+"/fraud-markers", s.api(s.listFraudMarkers))
 	mux.Handle("GET "+BasePath+"/fraud-markers/{FraudMarkerId}", s.api(s.getFraudMarker))
 	mux.Handle("POST "+BasePath+"/fraud-markers/{FraudMarkerId}/cancel", s.api(s.cancelFraudMarker))
+	if s.claims != nil {
+		const claim = BasePath + "/claims/{ClaimId}"
+		mux.Handle("POST "+BasePath+"/claims", s.api(s.createClaim))
+		mux.Handle("GET "+BasePath+"/claims", s.api(s.listClaims))
+		mux.Handle("GET "+claim, s.api(s.getClaim))
+		mux.Handle("POST "+claim+"/acknowledge", s.api(s.acknowledgeClaim))
+		mux.Handle("POST "+claim+"/confirm", s.api(s.confirmClaim))
+		mux.Handle("POST "+claim+"/cancel", s.api(s.cancelClaim))
+		mux.Handle("POST "+claim+"/complete", s.api(s.completeClaim))
+	}
 	mux.Handle("POST "+BasePath+"/refunds", s.api(s.createRefund))
 	mux.Handle("GET "+BasePath+"/refunds", s.api(s.listRefunds))
 	mux.Handle("GET "+BasePath+"/refunds/{RefundId}", s.api(s.getRefund))
@@ -176,6 +206,13 @@ func (s *Server) api(fn handlerFunc) http.Handler {
 			})
 			return
 		}
+		if s.sig != nil && changesData(r) {
+			if err := s.verifySignature(r, caller); err != nil {
+				badSignature.Add(r.Context(), 1)
+				s.writeError(w, r, &dict.Error{Kind: dict.KindSignatureInvalid, Detail: "Request signature not accepted: " + err.Error()})
+				return
+			}
+		}
 		status, body, err := fn(r, caller)
 		if err != nil {
 			s.writeError(w, r, err)
@@ -183,6 +220,21 @@ func (s *Server) api(fn handlerFunc) http.Handler {
 		}
 		s.writeXML(w, status, "application/xml", body)
 	})
+}
+
+// changesData tells a request that includes or alters data, which must be signed, from a query, which need not be. The
+// key check is a query sent as a POST.
+func changesData(r *http.Request) bool {
+	return r.Method != http.MethodGet && r.Method != http.MethodHead && r.URL.Path != BasePath+"/keys/check"
+}
+
+func (s *Server) verifySignature(r *http.Request, caller string) error {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+	if err != nil {
+		return err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	return s.sig.VerifyMessage(caller, raw)
 }
 
 func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
@@ -203,11 +255,18 @@ func (s *Server) writeXML(w http.ResponseWriter, status int, contentType string,
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	doc := append([]byte(xml.Header), out...)
+	if s.sig != nil {
+		if doc, err = s.sig.SignResponse(doc); err != nil {
+			s.log.Error("sign response", "error", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_, _ = io.WriteString(w, xml.Header)
-	_, _ = w.Write(out)
+	_, _ = w.Write(doc)
 }
 
 func decodeXML(r *http.Request, v any) error {
@@ -231,7 +290,7 @@ func (s *Server) withCorrelationID(next http.Handler) http.Handler {
 		var b [16]byte
 		_, _ = rand.Read(b[:])
 		ctx := context.WithValue(r.Context(), ctxKey{}, hex.EncodeToString(b[:]))
-		start := s.now()
+		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r.WithContext(ctx))
 		s.log.InfoContext(ctx, "request", "method", r.Method, "path", r.URL.Path, "status", rec.status,

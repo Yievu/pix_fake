@@ -1,6 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"log/slog"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -85,7 +89,7 @@ func TestRequireActorIsOffUnlessSetToTrue(t *testing.T) {
 }
 
 func TestTheChannelSettingsHaveSafeDefaults(t *testing.T) {
-	for _, k := range []string{"WALLET_PKI_MODE", "WALLET_TLS_CERT", "WALLET_TLS_KEY", "WALLET_TLS_ROOTS", "WALLET_TLS_SERVER_NAME", "WALLET_STA_URL", "WALLET_BACEN_REFRESH"} {
+	for _, k := range []string{"WALLET_PKI_MODE", "WALLET_TLS_CERT", "WALLET_TLS_KEY", "WALLET_PIA_CERT", "WALLET_PIA_KEY", "WALLET_TLS_ROOTS", "WALLET_TLS_SERVER_NAME", "WALLET_STA_URL", "WALLET_BACEN_REFRESH"} {
 		t.Setenv(k, "")
 	}
 
@@ -98,13 +102,114 @@ func TestTheChannelSettingsHaveSafeDefaults(t *testing.T) {
 	t.Setenv("WALLET_PKI_MODE", "on")
 	t.Setenv("WALLET_TLS_CERT", "/c.pem")
 	t.Setenv("WALLET_TLS_KEY", "/c.key")
+	t.Setenv("WALLET_PIA_CERT", "/s.pem")
+	t.Setenv("WALLET_PIA_KEY", "/s.key")
 	t.Setenv("WALLET_TLS_ROOTS", "/r.pem")
 	t.Setenv("WALLET_TLS_SERVER_NAME", "bacen")
 	t.Setenv("WALLET_STA_URL", "http://sta:8082")
 	t.Setenv("WALLET_BACEN_REFRESH", "10m")
 	c = Load()
-	if c.PKIMode != "on" || c.TLSCertFile != "/c.pem" || c.TLSKeyFile != "/c.key" || c.TLSRootsFile != "/r.pem" || c.TLSServerName != "bacen" ||
+	if c.PKIMode != "on" || c.TLSCertFile != "/c.pem" || c.TLSKeyFile != "/c.key" || c.PIACertFile != "/s.pem" || c.PIAKeyFile != "/s.key" || c.TLSRootsFile != "/r.pem" || c.TLSServerName != "bacen" ||
 		c.STAURL != "http://sta:8082" || c.BacenRefresh != 10*time.Minute {
 		t.Fatalf("%+v", c)
+	}
+}
+
+func TestInvalidConfigWarnings(t *testing.T) {
+	const key = "WALLET_TEST_CONFIG_VALUE"
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	if duration(key, time.Second) != time.Second || count(key, 7) != 7 || logs.Len() != 0 {
+		t.Fatalf("unset variables should silently use defaults, got %q", logs.String())
+	}
+
+	readDuration := func() any { return duration(key, time.Second) }
+	readCount := func() any { return count(key, 7) }
+	for _, tc := range []struct {
+		name, value string
+		read        func() any
+		want        any
+		warn        bool
+	}{
+		{"missing unit", "5", readDuration, time.Second, true},
+		{"negative duration", "-1s", readDuration, time.Second, true},
+		{"valid duration", "2s", readDuration, 2 * time.Second, false},
+		{"empty count", "", readCount, 7, true},
+		{"invalid count", "bad-input", readCount, 7, true},
+		{"zero count", "0", readCount, 7, true},
+		{"valid count", "3", readCount, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			t.Setenv(key, tc.value)
+			if got := tc.read(); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			msg := logs.String()
+			if tc.warn {
+				if !strings.Contains(msg, "level=WARN") || !strings.Contains(msg, key) || strings.Contains(msg, "bad-input") {
+					t.Fatalf("unexpected warning: %q", msg)
+				}
+			} else if msg != "" {
+				t.Fatalf("unexpected log: %q", msg)
+			}
+		})
+	}
+}
+
+func TestTheServerIdentityIsOffByDefault(t *testing.T) {
+	for _, k := range []string{"WALLET_SERVER_MTLS", "WALLET_SERVER_CERT", "WALLET_SERVER_KEY", "WALLET_PKI_ENV", "WALLET_TLS_ROOTS", "WALLET_QR_ADDR"} {
+		t.Setenv(k, "")
+	}
+	c := Load()
+
+	if c.ServerMTLS != "off" || c.ServerCertFile != "" || c.ServerKeyFile != "" || c.PKIEnv != "t" || c.QRAddr != "" || c.CheckServerMTLS() != nil {
+		t.Fatalf("%+v, check: %v", c, c.CheckServerMTLS())
+	}
+}
+
+func TestServerMTLSNeedsItsFilesAndAKnownValue(t *testing.T) {
+	good := map[string]string{"WALLET_SERVER_MTLS": "on", "WALLET_SERVER_CERT": "/s.pem", "WALLET_SERVER_KEY": "/s.key", "WALLET_TLS_ROOTS": "/root.pem", "WALLET_PKI_ENV": "t", "WALLET_QR_ADDR": ":9092"}
+	set := func(drop, key, value string) {
+		for k, v := range good {
+			t.Setenv(k, v)
+		}
+		if drop != "" {
+			t.Setenv(drop, "")
+		}
+		if key != "" {
+			t.Setenv(key, value)
+		}
+	}
+
+	set("", "", "")
+	if err := Load().CheckServerMTLS(); err != nil {
+		t.Fatalf("a full configuration: %v", err)
+	}
+	for _, missing := range []string{"WALLET_SERVER_CERT", "WALLET_SERVER_KEY", "WALLET_TLS_ROOTS", "WALLET_QR_ADDR"} {
+		set(missing, "", "")
+		if err := Load().CheckServerMTLS(); err == nil || !strings.Contains(err.Error(), missing) {
+			t.Errorf("without %s: %v; want an error that names it", missing, err)
+		}
+	}
+	set("", "WALLET_SERVER_MTLS", "maybe")
+	if err := Load().CheckServerMTLS(); err == nil {
+		t.Error("WALLET_SERVER_MTLS=maybe was accepted")
+	}
+	set("", "WALLET_PKI_ENV", "x")
+	if err := Load().CheckServerMTLS(); err == nil {
+		t.Error("WALLET_PKI_ENV=x was accepted")
+	}
+	set("", "WALLET_SERVER_MTLS", "off")
+	t.Setenv("WALLET_SERVER_CERT", "")
+	if err := Load().CheckServerMTLS(); err != nil {
+		t.Errorf("off needs no files: %v", err)
 	}
 }

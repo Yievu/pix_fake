@@ -8,6 +8,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"pixfake/wallet/internal/platform/audit"
+	"pixfake/wallet/internal/platform/clock"
+	"pixfake/wallet/internal/platform/db"
 )
 
 // Postgres is the Store in the wallet's database.
@@ -36,7 +39,13 @@ func (p *Postgres) Report(ctx context.Context, id string) (Report, bool, error) 
 }
 
 func (p *Postgres) SaveReport(ctx context.Context, r Report) error {
-	_, err := p.pool.Exec(ctx, `
+	return db.InTx(ctx, p.pool, func(tx pgx.Tx) error {
+		var before string
+		err := tx.QueryRow(ctx, `SELECT result FROM med_reports WHERE id = $1 FOR UPDATE`, r.ID).Scan(&before)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
 		INSERT INTO med_reports (id, transaction_id, payment_id, account_id, status, situation, details, amount_cents,
 			block_id, blocked_cents, block_status, result, funds_recovery_id, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
@@ -44,9 +53,16 @@ func (p *Postgres) SaveReport(ctx context.Context, r Report) error {
 			status = EXCLUDED.status, situation = EXCLUDED.situation, details = EXCLUDED.details, block_id = EXCLUDED.block_id,
 			blocked_cents = EXCLUDED.blocked_cents, block_status = EXCLUDED.block_status, result = EXCLUDED.result,
 			updated_at = EXCLUDED.updated_at`,
-		r.ID, r.TransactionID, nullable(r.PaymentID), nullable(r.AccountID), r.Status, r.Situation, r.Details, r.AmountCents,
-		nullable(r.BlockID), r.BlockedCents, r.BlockStatus, r.Result, r.FundsRecoveryID, r.CreatedAt, r.UpdatedAt)
-	return err
+			r.ID, r.TransactionID, nullable(r.PaymentID), nullable(r.AccountID), r.Status, r.Situation, r.Details, r.AmountCents,
+			nullable(r.BlockID), r.BlockedCents, r.BlockStatus, r.Result, r.FundsRecoveryID, r.CreatedAt, r.UpdatedAt); err != nil {
+			return err
+		}
+		// the analysis is what an operator does to the account
+		if r.Result == "" || before != "" || r.AccountID == "" {
+			return nil
+		}
+		return audit.Record(ctx, tx, r.AccountID, audit.ReportAnalysed, r.ID, map[string]any{"result": r.Result})
+	})
 }
 
 func (p *Postgres) BlockedFor(ctx context.Context, transactionID string) (Report, bool, error) {
@@ -202,13 +218,20 @@ func (p *Postgres) contestWhere(ctx context.Context, where string, arg any) (Con
 }
 
 func (p *Postgres) InsertContest(ctx context.Context, c Contest) (Contest, bool, error) {
-	stored, err := scanContest(p.pool.QueryRow(ctx, `
+	var stored Contest
+	err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) (err error) {
+		if stored, err = scanContest(tx.QueryRow(ctx, `
 		INSERT INTO med_contests (account_id, payment_id, transaction_id, request_id, situation, details, amount_cents, status, track_funds,
 			created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (request_id) DO NOTHING
 		RETURNING `+contestColumns,
-		c.AccountID, c.PaymentID, c.TransactionID, c.RequestID, c.Situation, c.Details, c.AmountCents, c.Status, c.TrackFunds, c.CreatedAt, c.UpdatedAt))
+			c.AccountID, c.PaymentID, c.TransactionID, c.RequestID, c.Situation, c.Details, c.AmountCents, c.Status, c.TrackFunds, c.CreatedAt, c.UpdatedAt)); err != nil {
+			return err
+		}
+		return audit.Record(ctx, tx, stored.AccountID, audit.ContestOpened, stored.ID,
+			map[string]any{"payment_id": stored.PaymentID, "amount_cents": stored.AmountCents})
+	})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		existing, _, err := p.contestWhere(ctx, `request_id = $1`, c.RequestID)
@@ -263,12 +286,13 @@ func (p *Postgres) ContestsOf(ctx context.Context, accountID string) ([]Contest,
 }
 
 func (p *Postgres) ContestsToSubmit(ctx context.Context, limit int) ([]Contest, error) {
-	return p.contests(ctx, `status IN ('OPENING', 'AGREED') AND updated_at < now() - interval '10 seconds' ORDER BY updated_at LIMIT $1`, limit)
+	return p.contests(ctx, `status IN ('OPENING', 'AGREED') AND updated_at < $2 ORDER BY updated_at LIMIT $1`,
+		limit, clock.Now().Add(-10*time.Second))
 }
 
 func (p *Postgres) RecoveriesToCheck(ctx context.Context, limit int) ([]Contest, error) {
-	return p.contests(ctx, `funds_recovery_id <> '' AND status IN ('REPORTED', 'REFUND_REQUESTED') AND updated_at < now() - interval '1 hour'
-		ORDER BY updated_at LIMIT $1`, limit)
+	return p.contests(ctx, `funds_recovery_id <> '' AND status IN ('REPORTED', 'REFUND_REQUESTED') AND updated_at < $2
+		ORDER BY updated_at LIMIT $1`, limit, clock.Now().Add(-time.Hour))
 }
 
 func (p *Postgres) SaveContest(ctx context.Context, c Contest) error {

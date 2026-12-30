@@ -1,8 +1,8 @@
 # DICT mock
 
 The Bacen **DICT** (Pix key directory and MED), following the [DICT API v2.13.0](docs/openapi.json): same paths, XML
-bodies, field names, validation and `problem+xml` errors, under `/api/v2`. Spec taken from the Bacen site on
-2026-11-11 (https://www.bcb.gov.br/content/estabilidadefinanceira/pix/API-DICT.html).
+bodies, field names, validation and `problem+xml` errors, under `/api/v2`. Where the spec comes from and when it was read:
+[`docs/specs.md`](../../docs/specs.md).
 
 ## Running
 
@@ -26,7 +26,7 @@ Migrations run at start; `GET /healthz` pings the database. `make setup` at the 
 
 ## mTLS (`PKI_MODE=on`, phase 32.4)
 
-With `PKI_MODE=off` (the default) nothing changes. With `on` the API listener (`DICT_ADDR`) serves HTTPS, TLS 1.2 or
+With `PKI_MODE=off` (the default of the program; `make setup` turns it on) there is no TLS. With `on` the API listener (`DICT_ADDR`) serves HTTPS, TLS 1.2 or
 later, and **requires a client certificate**; `/healthz`, `/mock` (the control API) move to a plain HTTP listener on
 `DICT_ADMIN_ADDR` (default `:9080`; in compose `8080` for the API and `9080` for the admin, both published).
 `DICT_ADMIN_ADDR` also works with `off`: it adds that listener without removing anything from the API one.
@@ -49,7 +49,7 @@ The caller's ISPB comes **only** from the certificate. A different `X-Participan
 
 | Variable | Default | |
 |---|---|---|
-| `PKI_MODE` | `off` | `on` turns mTLS on (compose: `PKI_MODE=on make setup`; the compose default is `off` until the wallet's client side exists, phase 32.9) |
+| `PKI_MODE` | `off` | `on` turns mTLS on (in compose it is `on` unless `PKI_MODE=off make setup`) |
 | `DICT_ADMIN_ADDR` | empty; `:9080` with `PKI_MODE=on` | the plain listener |
 | `PKI_ROOT`, `PKI_INTERMEDIATE` | `.pki/root.pem`, `.pki/intermediate.pem` | the simulated chain (a bundle in `PKI_ROOT` also works) |
 | `PKI_SERVER_CERT`, `PKI_SERVER_KEY` | `.pki/dict-server-chain.pem`, `.pki/keys/dict-server.key` | this service's certificate followed by the intermediate, and its key |
@@ -73,6 +73,7 @@ Fixed keys from [`internal/seed/data.go`](internal/seed/data.go): fictional ISPB
 | Banco Alfa `99000002` | Carlos Mendes | `0001` / `00456789`, `CACC` | `39053344705`, `+5521999990003`, `2b9d4e17-a3c8-4f65-8d02-7e1c6a0b5d93` |
 | Banco Beta `99000003` | Daniela Rocha | `0001` / `00567890`, `TRAN` | `16899535009`, `daniela.rocha@example.com` |
 | Banco Beta `99000003` | Mercadinho do Zé ME | `0001` / `00678901`, `CACC` | `45678912000155`, `+5531999990004` |
+| Banco Gama `99000004` | Paula Gomes | `0001` / `00789012`, `CACC` | `paula.gomes@example.com` |
 | Banco Alfa `99000002` | Eduardo Teixeira | `0001` / `00900001`, `CACC` | `24681357928`, `+5521999990005` |
 | Banco Alfa `99000002` | Fernanda Alves | `0001` / `00900002`, `SVGS` | `13579246828`, `+5521999990006` |
 | Banco Beta `99000003` | Gustavo Pires | `0001` / `00900003`, `TRAN` | `86420975310`, `+5531999990007` |
@@ -99,6 +100,7 @@ curl -s -H "X-Participant-ISPB: 99000001" -H "PI-RequestingParticipant: 99000001
 
 | Area | Operations |
 |------|------------|
+| Claims | `POST /claims`, `GET` (list), `GET /{Id}`, `POST /{Id}/acknowledge`, `/confirm`, `/cancel`, `/complete` |
 | Entries | `createEntry` `POST /entries` · `getEntry` `GET /entries/{Key}` · `updateEntry` `PUT /entries/{Key}` · `deleteEntry` `POST /entries/{Key}/delete` · `checkKeys` `POST /keys/check` |
 | Reconciliation | `createSyncVerification` `POST /sync-verifications` · `createCidSetFile` `POST /cids/files` · `getCidSetFile` `GET /cids/files/{Id}` · `listCidSetEvents` `GET /cids/events` · `getEntryByCid` `GET /cids/entries/{Cid}` |
 | Infraction reports | `POST /infraction-reports`, `GET` (list), `GET /{Id}`, `PUT /{Id}`, `POST /{Id}/acknowledge`, `/cancel`, `/close` |
@@ -108,7 +110,7 @@ curl -s -H "X-Participant-ISPB: 99000001" -H "PI-RequestingParticipant: 99000001
 | Funds recovery | `POST /funds-recoveries`, `GET /{Id}`, `PUT /{Id}`, `GET /{Id}/tracking-graph`, `GET /{Id}/infraction-reports`, `POST /{Id}/refund`, `GET /{Id}/refunds`, `POST /{Id}/cancel`; `createTrackingGraph` and `blockFundsRecovery` are `410` (deprecated) |
 | Events | `listEventNotifications` `GET /event-notifications` |
 
-Creates answer `201`, everything else `200`. Claims and policies are `404`.
+Creates answer `201`, everything else `200`. Policies are `404`.
 
 ## Behavior
 
@@ -118,6 +120,13 @@ Creates answer `201`, everything else `200`. Claims and policies are `404`.
   generated here (`Key` omitted). `SLRY` accounts are `AccountTypeInvalid`.
 - **`getEntry`** needs `PI-RequestingParticipant`, `PI-PayerId` and `PI-EndToEndId`. A key of the requesting
   participant is `400 EntryCannotBeQueriedForBookTransfer`.
+- **Claims.** `PORTABILITY` moves a person's key from another participant; `OWNERSHIP` takes a phone registered to
+  someone else. The claimer opens it, the donor acknowledges it and confirms (the entry is removed) or cancels, and the
+  claimer completes it (the entry is created; a portability keeps the `KeyOwnershipDate`). While it is not over, the key
+  cannot be changed, removed or registered (`EntryLockedByClaim`). Deadlines: `DICT_CLAIM_RESOLUTION_PERIOD` (7 days),
+  after which the donor may use `DEFAULT_OPERATION`, and `DICT_CLAIM_COMPLETION_PERIOD` (14 days), before which an
+  ownership claim confirmed without the customer cannot be completed. No claim events in `/event-notifications`:
+  follow them with `GET /claims?ModifiedAfter=`.
 - **`checkKeys`** takes 1–200 keys and keeps their order.
 - **Reconciliation.** Every entry has a CID (`hmacSha256` keyed by the `RequestId` that created it) and every write
   records a CID event in the same transaction. `createSyncVerification` compares the caller's VSync with the DICT's.
@@ -209,7 +218,15 @@ and the block example has a status (`BLOCKING`) the enumeration no longer has.
 
 ## Simplifications
 
-- No XML signatures (mTLS only with `PKI_MODE=on`), no rate limiting of its own, no claims. Check digits are not verified.
+- Changing the Bacen's signing certificate (`PKI_MODE=on`): upload the next one to the STA, announce it
+  (`POST /mock/notices` there, `{"serial","message","effectiveAt"}`, at least `STA_NOTICE_LEAD` = 7 days ahead) and,
+  once in effect, `PUT /mock/signing {"nextPercent":10}` on the admin port. `mock/spi` has the same control.
+- `POST /mock/signing-faults {"fault":"digest","count":1}` (admin port, `PKI_MODE=on`) makes the next signatures of the
+  mock wrong: `unsigned`, `digest`, `content`, `signer` or `expired`; `DELETE` clears. `mock/spi` has the same control for
+  what the Bacen signs. Metrics: `signature.faults` and `signature.refused`.
+- mTLS and XML signatures only with `PKI_MODE=on`: requests that include or alter data must be signed
+  (`RequestSignatureInvalid`) and every XML answer is signed with the Bacen's certificate (`PKI_SIGN_CERT`,
+  `PKI_SIGN_KEY`). No rate limiting of its own. Check digits are not verified.
 - A key already registered is `409 ResourceConflict`; an unexpected error is `503` with `Retry-After` (the spec has no
   `500`). Deleting removes the row, so its `RequestId` can be reused.
 - MED: no `EffectiveRefundedAmount`, `RefundAccount` or `MonitorAccount`; an accepted refund is not checked against the

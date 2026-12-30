@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"pixfake/mock/dict/internal/clock"
 	"pixfake/mock/dict/internal/dict"
 )
 
@@ -18,6 +19,7 @@ type Store struct {
 	files     []dict.CIDFile
 	syncs     int64
 	med       med
+	claims    map[string]dict.Claim
 }
 
 func New() *Store {
@@ -28,7 +30,7 @@ func scope(participant string, kt dict.KeyType) string { return participant + "/
 
 func (s *Store) event(e dict.Entry, typ dict.CIDEventType) {
 	k := scope(e.Account.Participant, e.KeyType)
-	s.events[k] = append(s.events[k], dict.CIDEvent{Type: typ, CID: e.CID, Timestamp: time.Now().UTC().Truncate(time.Millisecond)})
+	s.events[k] = append(s.events[k], dict.CIDEvent{Type: typ, CID: e.CID, Timestamp: clock.Now().UTC().Truncate(time.Millisecond)})
 }
 
 func rid(participant, requestID string) string { return participant + "/" + requestID }
@@ -95,6 +97,7 @@ func (s *Store) Delete(_ context.Context, key string) error {
 		return dict.ErrNotFound
 	}
 	delete(s.entries, key)
+	delete(s.requestID, rid(old.Account.Participant, old.RequestID)) // as in PostgreSQL, where it goes with the row
 	s.event(old, dict.CIDRemoved)
 	return nil
 }

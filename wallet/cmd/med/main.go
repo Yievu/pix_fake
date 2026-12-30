@@ -15,11 +15,12 @@ import (
 	"strings"
 
 	"pixfake/wallet/internal/channel"
-	"pixfake/wallet/internal/ledger"
+	"pixfake/wallet/internal/customer"
 	"pixfake/wallet/internal/med"
 	"pixfake/wallet/internal/payment"
 	"pixfake/wallet/internal/pix"
 	"pixfake/wallet/internal/pixkey"
+	"pixfake/wallet/internal/platform/audit"
 	"pixfake/wallet/internal/platform/config"
 	"pixfake/wallet/internal/platform/db"
 )
@@ -39,7 +40,7 @@ func main() {
 		slog.Error("channel", "err", err)
 		os.Exit(1)
 	}
-	ctx := context.Background()
+	ctx := audit.WithActor(context.Background(), "cli")
 	pool, err := db.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
 		slog.Error("connect db", "err", err)
@@ -47,7 +48,7 @@ func main() {
 	}
 	defer pool.Close()
 
-	accounts := ledger.New(pool)
+	accounts := customer.Ledger(pool)
 	dict := pix.NewDictClient(cfg.DictBaseURL, cfg.ISPB, clients.Dict...)
 	keys := pixkey.New(accounts, dict, pixkey.NewPostgres(pool), cfg.ISPB)
 	payments := payment.New(accounts, keys, dict, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB, clients.SPI...), payment.NewPostgres(pool), cfg.ISPB)
