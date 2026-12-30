@@ -5,7 +5,10 @@ updates:
     directories:
       - /mock/dict
       - /mock/spi
+      - /mock/notification
+      - /mock/openfinance
       - /wallet
+      - /mcp
     schedule:
       interval: weekly
       day: saturday

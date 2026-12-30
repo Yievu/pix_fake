@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"errors"
+	"pixfake/wallet/internal/platform/clock"
 	"strings"
 	"time"
 
@@ -26,6 +27,15 @@ var (
 	ErrAccountNotActive    = errors.New("ledger: account not active")
 )
 
+// Holders says who the holder of an account is. The ledger asks it on every read of an account: the name and the tax id of an
+// Account come from the customer, the accounts table keeps neither.
+type Holders interface {
+	HolderOf(ctx context.Context, accountID string) (name, taxID string, found bool, err error)
+	// OpenHolder makes holderID the owner and holder of a new account; empty makes a customer with the account's id from
+	// name and taxID. A holderID that names no customer is an error.
+	OpenHolder(ctx context.Context, accountID, holderID, name, taxID string) error
+}
+
 // Branch and Number match what the DICT holds, so the wallet recognizes its own keys.
 type Account struct {
 	ID         string // empty on Open means "generate one"
@@ -33,8 +43,11 @@ type Account struct {
 	Number     string
 	HolderName string
 	TaxID      string
-	Type       string        // CACC (the default), SVGS or TRAN
-	Status     AccountStatus // Active when opened
+	// HolderID is the customer that holds the account, on Open: empty makes a new customer with the
+	// account's id from HolderName and TaxID. It is not read back (the holder comes from Holders).
+	HolderID string
+	Type     string        // CACC (the default), SVGS or TRAN
+	Status   AccountStatus // Active when opened
 
 	// 0 means no limit.
 	ReceiveLimitCents int64
@@ -83,36 +96,77 @@ const (
 )
 
 type Ledger struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	holders Holders
+	policy  *LimitPolicy
+	now     func() time.Time
 }
 
-func New(pool *pgxpool.Pool) *Ledger { return &Ledger{pool: pool} }
+// New is a ledger that reads the holder of the accounts it returns from holders, and opens the holder of the accounts it makes.
+func New(pool *pgxpool.Pool, holders Holders) *Ledger { return &Ledger{pool: pool, holders: holders} }
+
+// withHolder sets the name and the tax id of a from its holder, when it has one.
+func (l *Ledger) withHolder(ctx context.Context, a Account) (Account, error) {
+	name, taxID, found, err := l.holders.HolderOf(ctx, a.ID)
+	if err != nil {
+		return Account{}, err
+	}
+	if found {
+		a.HolderName, a.TaxID = name, taxID
+	}
+	return a, nil
+}
 
 func (l *Ledger) Open(ctx context.Context, a Account) (Account, error) {
 	err := l.pool.QueryRow(ctx, `
-		INSERT INTO accounts (id, branch, number, holder_name, tax_id, account_type)
-		VALUES (COALESCE(NULLIF($1, '')::uuid, gen_random_uuid()), $2, $3, $4, $5, COALESCE(NULLIF($6, ''), 'CACC'))
+		INSERT INTO accounts (id, branch, number, account_type)
+		VALUES (COALESCE(NULLIF($1, '')::uuid, gen_random_uuid()), $2, $3, COALESCE(NULLIF($4, ''), 'CACC'))
 		RETURNING id, account_type, status, COALESCE(receive_limit_cents, 0), created_at`,
-		strings.ToLower(a.ID), a.Branch, a.Number, a.HolderName, a.TaxID, a.Type).Scan(&a.ID, &a.Type, &a.Status, &a.ReceiveLimitCents, &a.OpenedAt)
+		strings.ToLower(a.ID), a.Branch, a.Number, a.Type).Scan(&a.ID, &a.Type, &a.Status, &a.ReceiveLimitCents, &a.OpenedAt)
 	if isCode(err, "23505") {
 		return Account{}, ErrAccountExists
 	}
-	return a, err
+	if err != nil {
+		return a, err
+	}
+	if err := l.holders.OpenHolder(ctx, a.ID, a.HolderID, a.HolderName, a.TaxID); err != nil {
+		// The account was made a moment ago and has no entries: take it back, so a failed Open leaves nothing.
+		if _, derr := l.pool.Exec(ctx, `DELETE FROM accounts WHERE id = $1`, a.ID); derr != nil {
+			return Account{}, errors.Join(err, derr)
+		}
+		return Account{}, err
+	}
+	return a, nil
 }
 
 func (l *Ledger) Account(ctx context.Context, accountID string) (Account, error) {
 	var a Account
 	err := l.pool.QueryRow(ctx, `
-		SELECT id, branch, number, holder_name, tax_id, account_type, status, COALESCE(receive_limit_cents, 0), created_at FROM accounts WHERE id = $1`,
-		strings.ToLower(accountID)).Scan(&a.ID, &a.Branch, &a.Number, &a.HolderName, &a.TaxID, &a.Type, &a.Status, &a.ReceiveLimitCents, &a.OpenedAt)
+		SELECT id, branch, number, account_type, status, COALESCE(receive_limit_cents, 0), created_at FROM accounts WHERE id = $1`,
+		strings.ToLower(accountID)).Scan(&a.ID, &a.Branch, &a.Number, &a.Type, &a.Status, &a.ReceiveLimitCents, &a.OpenedAt)
 	if errors.Is(err, pgx.ErrNoRows) || isCode(err, "22P02") {
 		return Account{}, ErrAccountNotFound
 	}
-	return a, err
+	if err != nil {
+		return a, err
+	}
+	return l.withHolder(ctx, a)
+}
+
+// NotActive lists the accounts that are blocked or closed, without their holders.
+func (l *Ledger) NotActive(ctx context.Context) ([]Account, error) {
+	rows, err := l.pool.Query(ctx, `SELECT id::text, branch, number, status FROM accounts WHERE status <> $1 ORDER BY branch, number`, Active)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (a Account, err error) {
+		return a, row.Scan(&a.ID, &a.Branch, &a.Number, &a.Status)
+	})
 }
 
 func (l *Ledger) SetStatus(ctx context.Context, accountID string, status AccountStatus) error {
-	tag, err := l.pool.Exec(ctx, `UPDATE accounts SET status = $2 WHERE id = $1`, strings.ToLower(accountID), status)
+	tag, err := l.pool.Exec(ctx, `UPDATE accounts SET status = $2,
+		closed_at = CASE WHEN $2 = 'CLOSED' THEN COALESCE(closed_at, $3) END WHERE id = $1`, strings.ToLower(accountID), status, clock.Now())
 	if isCode(err, "22P02") || (err == nil && tag.RowsAffected() == 0) {
 		return ErrAccountNotFound
 	}
@@ -149,12 +203,15 @@ func notSpendable(ctx context.Context, tx pgx.Tx, accountID string) error {
 func (l *Ledger) AccountByNumber(ctx context.Context, branch, number string) (Account, error) {
 	var a Account
 	err := l.pool.QueryRow(ctx, `
-		SELECT id, branch, number, holder_name, tax_id, account_type, status, COALESCE(receive_limit_cents, 0), created_at FROM accounts WHERE branch = $1 AND number = $2`,
-		branch, number).Scan(&a.ID, &a.Branch, &a.Number, &a.HolderName, &a.TaxID, &a.Type, &a.Status, &a.ReceiveLimitCents, &a.OpenedAt)
+		SELECT id, branch, number, account_type, status, COALESCE(receive_limit_cents, 0), created_at FROM accounts WHERE branch = $1 AND number = $2`,
+		branch, number).Scan(&a.ID, &a.Branch, &a.Number, &a.Type, &a.Status, &a.ReceiveLimitCents, &a.OpenedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrAccountNotFound
 	}
-	return a, err
+	if err != nil {
+		return a, err
+	}
+	return l.withHolder(ctx, a)
 }
 
 type MovementKind string
@@ -174,11 +231,42 @@ type Movement struct {
 }
 
 // beforeID 0 means the newest.
-func (l *Ledger) Movements(ctx context.Context, accountID string, beforeID int64, limit int) ([]Movement, error) {
-	rows, err := l.pool.Query(ctx, `
-		SELECT id, kind, amount_cents, reference, created_at FROM ledger_entries
-		WHERE account_id = $1 AND kind IN ('CREDIT', 'DEBIT', 'SETTLE') AND ($2 = 0 OR id < $2)
-		ORDER BY id DESC LIMIT $3`, strings.ToLower(accountID), beforeID, limit)
+// MovementFilter narrows the movements; a zero field does not.
+type MovementFilter struct {
+	From, To time.Time // From included, To not
+	Kind     MovementKind
+}
+
+const movementsQuery = `
+	SELECT id, kind, amount_cents, reference, created_at FROM ledger_entries
+	WHERE account_id = $1 AND kind = ANY($4) AND ($2 = 0 OR id < $2)
+		AND created_at >= $5 AND created_at < $6
+	ORDER BY id DESC LIMIT $3`
+
+// movementsArgs keeps the date bounds always present, so that the index on them serves the query.
+func movementsArgs(accountID string, beforeID int64, limit int, filters []MovementFilter) []any {
+	var f MovementFilter
+	if len(filters) > 0 {
+		f = filters[0]
+	}
+	kinds := []string{string(kindCredit), "DEBIT", string(kindSettle)}
+	switch f.Kind {
+	case Credited:
+		kinds = kinds[:1]
+	case Debited:
+		kinds = kinds[1:]
+	}
+	if f.From.IsZero() {
+		f.From = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	if f.To.IsZero() {
+		f.To = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	return []any{strings.ToLower(accountID), beforeID, limit, kinds, f.From, f.To}
+}
+
+func (l *Ledger) Movements(ctx context.Context, accountID string, beforeID int64, limit int, filter ...MovementFilter) ([]Movement, error) {
+	rows, err := l.pool.Query(ctx, movementsQuery, movementsArgs(accountID, beforeID, limit, filter)...)
 	if err != nil {
 		return nil, mapAccountErr(err)
 	}
@@ -234,7 +322,7 @@ func (l *Ledger) Credit(ctx context.Context, accountID string, cents int64, refe
 }
 
 // Idempotent by reference: the same reference, account and amount returns the existing reservation.
-func (l *Ledger) Reserve(ctx context.Context, accountID string, cents int64, reference string) (Reservation, error) {
+func (l *Ledger) Reserve(ctx context.Context, accountID string, cents int64, reference string, spend ...Spend) (Reservation, error) {
 	if cents <= 0 {
 		return Reservation{}, ErrInvalidAmount
 	}
@@ -275,6 +363,11 @@ func (l *Ledger) Reserve(ctx context.Context, accountID string, cents int64, ref
 		if tag.RowsAffected() == 0 {
 			return notSpendable(ctx, tx, accountID) // rolls back the reservation row too
 		}
+		for _, sp := range spend {
+			if err := l.spend(ctx, tx, accountID, cents, reference, sp); err != nil {
+				return err
+			}
+		}
 		return addEntry(ctx, tx, accountID, kindReserve, cents, reference)
 	})
 	if err != nil {
@@ -284,7 +377,7 @@ func (l *Ledger) Reserve(ctx context.Context, accountID string, cents int64, ref
 }
 
 // Idempotent by reference.
-func (l *Ledger) Transfer(ctx context.Context, fromAccountID, toAccountID string, cents int64, reference string) error {
+func (l *Ledger) Transfer(ctx context.Context, fromAccountID, toAccountID string, cents int64, reference string, spend ...Spend) error {
 	if cents <= 0 {
 		return ErrInvalidAmount
 	}
@@ -312,6 +405,12 @@ func (l *Ledger) Transfer(ctx context.Context, fromAccountID, toAccountID string
 				return ErrReferenceConflict
 			}
 			return nil
+		}
+
+		for _, sp := range spend {
+			if err := l.spend(ctx, tx, from, cents, reference, sp); err != nil {
+				return err
+			}
 		}
 
 		// the condition is what stops two transfers spending the same money
@@ -529,6 +628,9 @@ func closeIn(ctx context.Context, tx pgx.Tx, reservationID string, to Reservatio
 
 	back := int64(0)
 	if to == Released {
+		if _, err := tx.Exec(ctx, `DELETE FROM limit_usage WHERE reference = $1`, reference); err != nil {
+			return err
+		}
 		back = cents
 	}
 	if _, err := tx.Exec(ctx, `

@@ -10,6 +10,8 @@ import (
 
 	"pixfake/wallet/internal/ledger"
 	"pixfake/wallet/internal/pix"
+	"pixfake/wallet/internal/platform/clock"
+	"pixfake/wallet/internal/risk"
 )
 
 var (
@@ -81,6 +83,9 @@ type Resolution struct {
 	// Of a Pix Saque or Troco: what the charge fixes, with CashCents 0 when CashEditable lets the payer choose it.
 	Withdrawal   *pix.Withdrawal
 	CashEditable bool
+	// What the DICT counted of the payee; nil for a key of the wallet's own.
+	Signals *risk.Signals
+	Risk    risk.Verdict // at the time of resolving, not stored
 }
 
 type Payment struct {
@@ -96,6 +101,8 @@ type Payment struct {
 	OriginalPaymentID string
 	RequestID         string
 	ReturnReason      string // of a return: MD06, SL02, BE08 or FR01
+	ClientID          string // of a return asked through the API Pix: the id the client gave it
+	NatureLimitCents  int64  // not stored: what the returns of this reason may add up to, when above zero
 	ReturnedCents     int64
 	Initiation        string // MANU, DICT, QRES or QRDN; empty for a return
 	TxID              string
@@ -126,14 +133,14 @@ func (p Payment) Submitted() bool { return !p.SubmittedAt.IsZero() }
 
 type Accounts interface {
 	Account(ctx context.Context, id string) (ledger.Account, error)
-	Reserve(ctx context.Context, accountID string, cents int64, reference string) (ledger.Reservation, error)
+	Reserve(ctx context.Context, accountID string, cents int64, reference string, spend ...ledger.Spend) (ledger.Reservation, error)
 	ReserveFromBlock(ctx context.Context, accountID, blockID string, cents int64, reference string) (ledger.Reservation, error)
 	Settle(ctx context.Context, reservationID string) error
 	Release(ctx context.Context, reservationID string) error
-	Transfer(ctx context.Context, fromAccountID, toAccountID string, cents int64, reference string) error
+	Transfer(ctx context.Context, fromAccountID, toAccountID string, cents int64, reference string, spend ...ledger.Spend) error
 	Credit(ctx context.Context, accountID string, cents int64, reference string) error
 	AccountByNumber(ctx context.Context, branch, number string) (ledger.Account, error)
-	Movements(ctx context.Context, accountID string, beforeID int64, limit int) ([]ledger.Movement, error)
+	Movements(ctx context.Context, accountID string, beforeID int64, limit int, filter ...ledger.MovementFilter) ([]ledger.Movement, error)
 	HeldBefore(ctx context.Context, before time.Time, limit int) ([]ledger.Reservation, error)
 }
 
@@ -157,6 +164,8 @@ type Store interface {
 	Insert(ctx context.Context, p Payment) (stored Payment, created bool, err error)
 	Discard(ctx context.Context, id string) error
 	ByID(ctx context.Context, id string) (Payment, bool, error)
+	// History is what the account sent and settled since then.
+	History(ctx context.Context, accountID string, since time.Time) (risk.History, error)
 	ByEndToEnd(ctx context.Context, endToEndID string, direction Direction) (Payment, bool, error)
 	ByResolution(ctx context.Context, resolutionID string) (Payment, bool, error)
 	ByResource(ctx context.Context, resourceID string) (Payment, bool, error)
@@ -164,6 +173,8 @@ type Store interface {
 	ByReservation(ctx context.Context, reservationID string) (Payment, bool, error)
 	ByReferences(ctx context.Context, accountID string, refs []string) ([]Payment, error)
 	InsertReturn(ctx context.Context, p Payment) (stored Payment, created bool, err error)
+	// ReturnsOf lists the returns of the payments, the oldest first.
+	ReturnsOf(ctx context.Context, originalIDs []string) ([]Payment, error)
 	MarkSubmitted(ctx context.Context, id, resourceID string, at time.Time) error
 	Close(ctx context.Context, id string, status Status, rejectCode, rejectReason string, at time.Time) (bool, error)
 	Unsent(ctx context.Context, before time.Time, limit int) ([]Payment, error)
@@ -228,12 +239,13 @@ type Service struct {
 	recurrences Recurrences
 
 	withdrawalDay, withdrawalNight int64 // most cash of a Pix Saque or Troco, in cents
+	risk                           risk.Policy
 }
 
 func New(accounts Accounts, keys Keys, dict Directory, bank Bank, store Store, ispb string) *Service {
 	return &Service{
 		accounts: accounts, keys: keys, dict: dict, bank: bank, store: store, ispb: ispb, city: DefaultCity,
-		codMun: pix.DefaultMunicipality, now: time.Now, withdrawalDay: DefaultWithdrawalDayLimit,
+		codMun: pix.DefaultMunicipality, now: clock.Now, withdrawalDay: DefaultWithdrawalDayLimit,
 		withdrawalNight: DefaultWithdrawalNightLimit,
 	}
 }
@@ -289,10 +301,10 @@ func (s *Service) resolve(ctx context.Context, res Resolution) (Resolution, erro
 		}
 		res.BookTransfer, res.PayeeAccountID = true, payee.ID
 		res.Payee = s.partyOf(payee, key)
-		return s.store.SaveResolution(ctx, res)
+		return s.saveResolved(ctx, res)
 	}
 
-	entry, err := s.dict.GetEntry(ctx, pix.GetEntryParams{Key: key, PayerID: acct.TaxID, EndToEndID: e2e})
+	entry, err := s.dict.GetEntry(ctx, pix.GetEntryParams{Key: key, PayerID: acct.TaxID, EndToEndID: e2e, Statistics: true})
 	switch {
 	case errors.Is(err, pix.ErrNotFound):
 		return Resolution{}, ErrKeyNotFound
@@ -309,7 +321,10 @@ func (s *Service) resolve(ctx context.Context, res Resolution) (Resolution, erro
 		Branch: entry.Account.Branch, AccountNumber: entry.Account.AccountNumber, AccountType: entry.Account.AccountType,
 		Key: entry.Key,
 	}
-	return s.store.SaveResolution(ctx, res)
+	if res.Signals = signalsOf(entry); res.Signals == nil {
+		slog.WarnContext(ctx, "the DICT sent no statistics, the payment is not judged by them", "account", acct.ID)
+	}
+	return s.saveResolved(ctx, res)
 }
 
 func (s *Service) partyOf(a ledger.Account, key string) Payee {
@@ -323,6 +338,13 @@ type PayInput struct {
 	ResolutionID string
 	AmountCents  int64
 	Message      string
+	Unattended   bool // a debit the holder authorised beforehand
+	// AcknowledgeRisk is the payer's yes to a payment that asks for confirmation. A refusal stays.
+	AcknowledgeRisk bool
+}
+
+func spendOf(res Resolution, unattended bool) ledger.Spend {
+	return ledger.Spend{ToPerson: len(res.Payee.TaxID) != 14, Unattended: unattended} // 14 digits is a CNPJ
 }
 
 // One resolution makes at most one payment; repeating the call finishes it, and another amount or message is a conflict.
@@ -363,6 +385,9 @@ func (s *Service) Pay(ctx context.Context, in PayInput) (Payment, error) {
 	if err != nil {
 		return Payment{}, err
 	}
+	if err := s.checkRisk(ctx, res, in); err != nil {
+		return Payment{}, err
+	}
 	if res.BookTransfer {
 		if err := s.checkOwnCharge(ctx, res, in.AmountCents); err != nil {
 			return Payment{}, err
@@ -370,7 +395,7 @@ func (s *Service) Pay(ctx context.Context, in PayInput) (Payment, error) {
 		return s.payInside(ctx, res, in)
 	}
 	// The reference is the EndToEndId, so reserving again for the same payment moves nothing.
-	rsv, err := s.accounts.Reserve(ctx, acct.ID, in.AmountCents, res.EndToEndID)
+	rsv, err := s.accounts.Reserve(ctx, acct.ID, in.AmountCents, res.EndToEndID, spendOf(res, in.Unattended))
 	if errors.Is(err, ledger.ErrReferenceConflict) {
 		return Payment{}, ErrResolutionConflict // an earlier attempt reserved another amount and stopped halfway
 	}
@@ -499,6 +524,21 @@ func (s *Service) orderOf(ctx context.Context, p Payment) ([]byte, error) {
 		Withdrawal: p.Withdrawal,
 	}, s.now())
 	return body, err
+}
+
+// ResolutionAccount is the account a resolution was made for, the one that pays with it.
+func (s *Service) ResolutionAccount(ctx context.Context, id string) (string, error) {
+	if id == "" {
+		return "", ErrResolutionNotFound
+	}
+	res, found, err := s.store.Resolution(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "", ErrResolutionNotFound
+	}
+	return res.AccountID, nil
 }
 
 func (s *Service) Get(ctx context.Context, id string) (Payment, error) {

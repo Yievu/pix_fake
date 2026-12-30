@@ -43,6 +43,19 @@ upload() {
   return 1
 }
 
+# the simulated Bacen signs what the SPI delivers
+if [ ! -f "$PKI_DIR/certs/bc-sign.pem" ]; then
+  pki issue --name bc-sign --type bc-sign --ispb 00038166 --env "$STA_ENV" --legal-name "Banco Central"
+fi
+upload CPIA "$PKI_DIR/certs/bc-sign.pem"
+chmod 644 "$PKI_DIR/keys/bc-sign.key"
+# the one the Bacen will change to: published with the current one, used only for the share the mocks are told
+if [ ! -f "$PKI_DIR/certs/bc-sign-next.pem" ]; then
+  pki issue --name bc-sign-next --type bc-sign --ispb 00038166 --env "$STA_ENV" --legal-name "Banco Central"
+fi
+upload CPIA "$PKI_DIR/certs/bc-sign-next.pem"
+chmod 644 "$PKI_DIR/keys/bc-sign-next.key"
+
 for entry in $PARTICIPANTS; do
   IFS=: read -r ispb name legal <<<"$entry"
   for pair in "pic:CPIC" "pia:CPIA"; do
@@ -52,10 +65,36 @@ for entry in $PARTICIPANTS; do
     fi
     upload "$code" "$PKI_DIR/certs/$name-$type.pem"
   done
+  # mock/spi signs for the simulated banks, from inside its container
+  if [ "$name" != "wallet" ]; then chmod 644 "$PKI_DIR/keys/$name-pia.key"; fi
   for range in $ALLOWED_RANGES; do
-    curl -s -o /dev/null -X POST -H "Authorization: Bearer $STA_TOKEN" -H 'Content-Type: application/json' \
-      -d "{\"ip\":\"$range\"}" "$STA_URL/spbweb/api/v1/participants/$ispb/ips"
+    # a range already registered is a 409
+    status="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $STA_TOKEN" -H 'Content-Type: application/json' \
+      -d "{\"ip\":\"$range\"}" "$STA_URL/spbweb/api/v1/participants/$ispb/ips")"
+    case "$status" in
+      2??|409) ;;
+      *) echo "pki-seed: the STA refused the range $range of $ispb ($status)" >&2; exit 1 ;;
+    esac
   done
+done
+
+# QR code sites (CERTQRC, one host each) and the certificates that sign the payloads served there
+for site in "spi-qr:99000002:spi" "wallet-qr:99000001:wallet"; do
+  IFS=: read -r name ispb host <<<"$site"
+  if [ ! -f "$PKI_DIR/certs/$name.pem" ]; then
+    pki issue --name "$name" --type qrc --ispb "$ispb" --sisbacen 1 --env "$STA_ENV" --host "$host$host_suffix"
+  fi
+  upload CQRC "$PKI_DIR/certs/$name.pem"
+  cat "$PKI_DIR/certs/$name.pem" "$PKI_DIR/intermediate.pem" >"$PKI_DIR/$name-chain.pem"
+  chmod 644 "$PKI_DIR/keys/$name.key"
+done
+for signer in wallet:99000001 alfa:99000002 beta:99000003 gama:99000004; do
+  IFS=: read -r name ispb <<<"$signer"
+  if [ ! -f "$PKI_DIR/certs/$name-jws.pem" ]; then
+    pki issue --name "$name-jws" --type jws --ispb "$ispb" --sisbacen 1 --env "$STA_ENV" --legal-name "PSP $name"
+  fi
+  cat "$PKI_DIR/certs/$name-jws.pem" "$PKI_DIR/intermediate.pem" "$PKI_DIR/root.pem" >"$PKI_DIR/$name-jws-chain.pem"
+  chmod 644 "$PKI_DIR/keys/$name-jws.key"
 done
 
 echo "pki-seed: server certificates for dict, spi and sta; CPIC and CPIA of $(echo "$PARTICIPANTS" | wc -w | tr -d ' ') participants uploaded to $STA_URL"

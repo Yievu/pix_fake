@@ -163,7 +163,7 @@
     <p class="hint">Through the SPI mock's control API: Banco Alfa or Beta sends a pacs.008, the SPI forwards it to the wallet's stream, the worker answers and is credited on ACCC.</p>
     <div class="presets" id="recv-presets"></div>
     <div class="grid">
-      <label>From<select id="recv-from"><option value="99000002">Banco Alfa (99000002)</option><option value="99000003">Banco Beta (99000003)</option></select></label>
+      <label>From<select id="recv-from"><option value="99000002">Banco Alfa (99000002)</option><option value="99000003">Banco Beta (99000003)</option><option value="99000004">Banco Gama (99000004, indirect)</option></select></label>
       <label>To account<select id="recv-account"></select></label>
       <label>Amount (R$)<input id="recv-amount" value="25.00"></label>
       <label>Key used (optional)<input id="recv-key" placeholder="ana.souza@example.com"></label>
@@ -217,6 +217,53 @@
   </div>
 </section>
 
+<section class="tab" data-tab="all" data-title="All operations">
+  <div class="card">
+    <h2>Any operation of the wallet (gRPC)</h2>
+    <p class="hint">Scheduled payments, Pix Automático, claims, MED contests, limits, contacts, receipts and the rest. The list comes from the gRPC contract.</p>
+    <div class="row"><select id="op-name" onchange="pickOperation()"></select><input id="op-account" placeholder="account id"></div>
+    <textarea id="op-body" rows="9" style="width:100%" spellcheck="false" class="mono"></textarea>
+    <div class="row"><button class="btn" onclick="runOperation(this)">Run</button></div>
+    <pre id="op-out" class="mono"></pre>
+  </div>
+  <div class="card">
+    <h2>API Pix</h2>
+    <p class="hint">Charges with a due date, Pix Saque and Troco, devolutions, webhooks and recurrences, as the account above.</p>
+    <div class="row"><select id="px-example" onchange="pickPix()"></select></div>
+    <div class="row"><select id="px-method"><option>GET</option><option>PUT</option><option>POST</option><option>PATCH</option><option>DELETE</option></select><input id="px-path" class="mono" style="flex:1"></div>
+    <textarea id="px-body" rows="9" style="width:100%" spellcheck="false" class="mono"></textarea>
+    <div class="row"><button class="btn" onclick="runPix(this)">Send</button></div>
+    <pre id="px-out" class="mono"></pre>
+  </div>
+</section>
+
+<section class="tab" data-tab="scenarios" data-title="Scenarios">
+  <div class="card">
+    <h2>Scenarios</h2>
+    <p class="hint">Each one moves the controlled clock of the wallet, the DICT and the SPI, and puts it back at the end. Needs make sim.</p>
+    <table><thead><tr><th>Name</th><th>What it shows</th><th></th></tr></thead><tbody id="scenarios"></tbody></table>
+    <pre id="scn-out"></pre>
+  </div>
+</section>
+
+<section class="tab" data-tab="backoffice" data-title="Back office">
+  <div class="card">
+    <h2>Reports to analyse</h2>
+    <p class="hint">MED reports with the money blocked. Agreeing is a supervisor's action; disagreeing gives the money back to the customer.</p>
+    <div class="row"><button class="btn ghost" onclick="loadBackoffice()">Refresh</button></div>
+    <table><thead><tr><th>Report</th><th>Situation</th><th>Amount</th><th>Blocked</th><th>Due</th><th></th></tr></thead><tbody id="bo-reports"></tbody></table>
+    <div class="err" id="bo-err"></div>
+  </div>
+  <div class="card">
+    <h2>Refused book-transfer reports</h2>
+    <table><thead><tr><th>Payment</th><th>Reason</th><th>Amount</th><th></th></tr></thead><tbody id="bo-book"></tbody></table>
+  </div>
+  <div class="card">
+    <h2>Blocked and closed accounts</h2>
+    <table><thead><tr><th>Branch</th><th>Number</th><th>Status</th></tr></thead><tbody id="bo-blocked"></tbody></table>
+  </div>
+</section>
+
 <section class="tab" data-tab="ops" data-title="Accounts &amp; ops">
   <div class="card">
     <h2>Wallet account status and limit</h2>
@@ -233,6 +280,20 @@
   <div class="card">
     <h2>SPI test accounts</h2>
     <table><thead><tr><th>Participant</th><th>Account</th><th>Holder</th><th>Status</th><th>How it answers</th></tr></thead><tbody id="spi-accounts"></tbody></table>
+  </div>
+</section>
+
+<section class="tab" data-tab="pi" data-title="PI accounts">
+  <div class="card">
+    <h2>The participants' accounts in the SPI</h2>
+    <p class="hint">The SPI settles each order at once and blocks its amount when it accepts it. An order the available balance does not cover is refused (AM04). Reset mocks takes the limits away.</p>
+    <div class="grid">
+      <label>Participant<select id="pi-ispb"><option value="99000001">Wallet</option><option value="99000002">Banco Alfa</option><option value="99000003">Banco Beta</option></select></label>
+      <label>Balance (R$)<input id="pi-amount" value="10,00"></label>
+    </div>
+    <div class="row"><button class="btn" onclick="setPI(this)">Set balance</button><button class="btn ghost" onclick="loadPI(this)">Refresh</button></div>
+    <div class="err" id="pi-err"></div>
+    <table><thead><tr><th>Participant</th><th>Limited</th><th>Available</th><th>Blocked</th></tr></thead><tbody id="pi-list"></tbody></table>
   </div>
 </section>
 
@@ -254,6 +315,32 @@
   </div>
 </section>
 
+<section class="tab" data-tab="notifications" data-title="Notifications">
+  <div class="card">
+    <h2>What the users were told</h2>
+    <p class="hint">The notification mock keeps what the wallet's worker sent it. Failures asked here are retried with a growing delay.</p>
+    <div class="row"><button class="btn ghost" onclick="loadNotifications(this)">Refresh</button><button class="btn" onclick="failNotifications(this)">Fail the next 3 sends</button></div>
+    <div class="err" id="n-err"></div>
+    <table><thead><tr><th>Received</th><th>Account</th><th>Event</th><th>Channel</th><th>Data</th></tr></thead><tbody id="n-list"></tbody></table>
+  </div>
+</section>
+
+<section class="tab" data-tab="openfinance" data-title="Open Finance">
+  <div class="card">
+    <h2>Pay from an account at another institution</h2>
+    <p class="hint">The wallet is the payment initiator: it asks the holder (the Open Finance mock) for a consent, the user authorises it there, and only then is the payment made. No money moves in the SPI or in the wallet.</p>
+    <div class="row">
+      <label>Customer<select id="of-account"></select></label>
+      <label>Pix key to pay<input id="of-key" value="+5521999990003"></label>
+      <label>Amount (R$)<input id="of-amount" value="10.00"></label>
+      <button class="btn" onclick="ofCreate(this)">Ask for the consent</button>
+      <button class="btn ghost" onclick="loadOpenFinance(this)">Refresh</button>
+    </div>
+    <div class="err" id="of-err"></div>
+    <table><thead><tr><th>Payee</th><th>Amount</th><th>Consent</th><th>Payment</th><th>At the holder, as the user</th><th>At the wallet</th></tr></thead><tbody id="of-list"></tbody></table>
+  </div>
+</section>
+
 <section class="tab" data-tab="messages" data-title="SPI messages">
   <div class="card">
     <h2>What the SPI exchanged with the wallet</h2>
@@ -262,6 +349,19 @@
       <label style="flex-direction:row;align-items:center;gap:6px">Participant <select id="m-part"><option>99000001</option><option>99000002</option><option>99000003</option></select></label></div>
     <table><thead><tr><th>When</th><th>Dir</th><th>Kind</th><th>Resource</th><th></th></tr></thead><tbody id="messages"></tbody></table>
     <pre class="xml" id="m-xml" hidden></pre>
+  </div>
+</section>
+
+<section class="tab" data-tab="certs" data-title="Certificates">
+  <div class="card">
+    <h2>Certificates the STA holds</h2>
+    <p>Only with the mocks in PKI mode. A deactivation is proposed by one operator and approved or rejected by another.</p>
+    <table><thead><tr><th>Participant</th><th>Purpose</th><th>Serial</th><th>Not after</th><th>Status</th><th></th></tr></thead><tbody id="certs"></tbody></table>
+  </div>
+  <div class="card">
+    <h2>Deactivation proposals</h2>
+    <table><thead><tr><th>Certificate</th><th>Justification</th><th>Status</th><th></th></tr></thead><tbody id="proposals"></tbody></table>
+    <div class="err" id="cert-err"></div>
   </div>
 </section>
 
@@ -399,7 +499,7 @@ let SPI_ACCOUNTS = [];
 async function loadSpiAccounts() {
   const { data } = await api("GET", "/api/spi/accounts");
   SPI_ACCOUNTS = data.accounts || [];
-  const bank = { "99000001": "Wallet", "99000002": "Banco Alfa", "99000003": "Banco Beta" };
+  const bank = { "99000001": "Wallet", "99000002": "Banco Alfa", "99000003": "Banco Beta", "99000004": "Banco Gama" };
   $("spi-accounts").innerHTML = SPI_ACCOUNTS.map((a) => `<tr><td>${bank[a.participant] || a.participant}</td><td>${a.branch}/${a.number} ${a.type}</td>
     <td>${esc(a.holder_name)}</td><td>${a.status}</td><td>${esc(a.scenario)}</td></tr>`).join("");
   $("dk-account").innerHTML = SPI_ACCOUNTS.filter((a) => a.participant !== "99000001")
@@ -412,6 +512,82 @@ async function loadDictKeys() {
   $("dk-list").innerHTML = (data.entries || []).map((e) => `<tr><td class="mono">${esc(e.key)}</td><td>${e.key_type}</td><td>${e.account.participant}</td>
     <td>${e.account.branch}/${e.account.number}</td><td>${esc(e.owner.name)}</td>
     <td>${e.account.participant === "99000001" ? '<span class="hint">wallet</span>' : `<button class="btn small danger" onclick="removeDictKey('${e.account.participant}', '${esc(e.key)}', this)">Remove</button>`}</td></tr>`).join("");
+}
+
+async function loadNotifications(btn) {
+  $("n-err").textContent = "";
+  await busy(btn, async () => {
+    try {
+      const { data } = await api("GET", "/api/notifications");
+      $("n-list").innerHTML = (data.notifications || []).reverse().map((n) => `<tr><td>${when(n.receivedAt)}</td><td class="mono">${esc(n.accountId)}</td>
+      <td class="mono">${esc(n.event)}</td><td>${esc(n.channel)}</td><td class="mono">${esc(JSON.stringify(n.data))}</td></tr>`).join("")
+        || `<tr><td colspan="5" class="hint">nothing yet</td></tr>`;
+    } catch (e) { $("n-err").textContent = e.message; }
+  });
+}
+async function failNotifications(btn) {
+  $("n-err").textContent = "";
+  await busy(btn, async () => {
+    try { await api("POST", "/api/notifications/faults", { status: 503, count: 3 }); event("wait", "The notification service fails the next 3 sends"); }
+    catch (e) { $("n-err").textContent = e.message; }
+  });
+}
+
+// --- Open Finance ---
+const OF_RPC = "/api/wallet/rpc/OpenFinanceService/";
+let OF_LIST = [];
+
+async function ofDo(btn, fn) {
+  $("of-err").textContent = "";
+  await busy(btn, async () => {
+    try { await fn(); } catch (e) { $("of-err").textContent = e.message; }
+    // a failed step may still have changed what is stored
+    try { await ofList(); } catch (e) { $("of-err").textContent ||= e.message; }
+  });
+}
+async function ofList() {
+  const account_id = $("of-account").value;
+  const { data } = await api("POST", OF_RPC + "ListInitiations", { account_id });
+  // GetInitiation is what asks the holder
+  OF_LIST = await Promise.all((data.initiations || []).map(async (i) =>
+    (await api("POST", OF_RPC + "GetInitiation", { account_id, initiation_id: i.id })).data.initiation));
+  $("of-list").innerHTML = OF_LIST.map((i, n) => {
+    const settled = ["ACSC", "RJCT", "CANC"].includes(i.payment_status);
+    const holder = i.consent_status === "AWAITING_AUTHORISATION"
+      ? `<button class="btn small" onclick="ofHolder(${n}, 'authorise', this)">Authorise</button> <button class="btn small ghost" onclick="ofHolder(${n}, 'reject', this)">Reject</button>`
+      : i.payment_id && !settled
+        ? `<button class="btn small" onclick="ofStatus(${n}, 'ACSC', this)">Settle</button> <button class="btn small ghost" onclick="ofStatus(${n}, 'RJCT', this)">Refuse</button>`
+        : "";
+    const pay = i.consent_status === "AUTHORISED" ? `<button class="btn small" onclick="ofSubmit(${n}, this)">Pay</button>` : "";
+    return `<tr><td>${esc(i.creditor_name)} <span class="mono">${esc(i.key)}</span></td><td>${money(Number(i.amount_cents))}</td>
+      <td>${esc(i.consent_status)}</td><td>${esc(i.consent_status === "CONSUMED" && !i.payment_id && i.rejection_code ? "REFUSED" : i.payment_status)} <span class="hint">${esc(i.rejection_code)}</span></td><td>${holder}</td><td>${pay}</td></tr>`;
+  }).join("") || `<tr><td colspan="6" class="hint">nothing yet</td></tr>`;
+}
+const loadOpenFinance = (btn) => ofDo(btn, async () => {});
+const ofCreate = (btn) => ofDo(btn, () => api("POST", OF_RPC + "CreateInitiation", { account_id: $("of-account").value,
+  request_id: "sim-" + Date.now(), key: $("of-key").value.trim(), amount_cents: cents($("of-amount").value) }));
+const ofHolder = (n, verb, btn) => ofDo(btn, () => api("POST", "/api/openfinance/" + verb, { consentId: OF_LIST[n].consent_id }));
+const ofStatus = (n, status, btn) => ofDo(btn, () => api("POST", "/api/openfinance/status", { paymentId: OF_LIST[n].payment_id, status }));
+const ofSubmit = (n, btn) => ofDo(btn, () => api("POST", OF_RPC + "SubmitInitiation", { account_id: OF_LIST[n].account_id,
+  initiation_id: OF_LIST[n].id, amount_cents: OF_LIST[n].amount_cents }));
+
+async function loadPI(btn) {
+  $("pi-err").textContent = "";
+  await busy(btn, async () => {
+    try {
+      const { data } = await api("GET", "/api/spi/pi-accounts");
+      $("pi-list").innerHTML = data.accounts.map((a) => `<tr><td>${esc(a.name)} <span class="mono">${esc(a.ispb)}</span></td><td>${a.limited ? "yes" : "no"}</td>
+      <td>${money(a.available_cents)}</td><td>${money(a.blocked_cents)}</td></tr>`).join("");
+    } catch (e) { $("pi-err").textContent = e.message; }
+  });
+}
+async function setPI(btn) {
+  $("pi-err").textContent = "";
+  await busy(btn, async () => {
+    try { await api("PUT", `/api/spi/pi-accounts/${$("pi-ispb").value}`, { balance_cents: cents($("pi-amount").value) }); event("wait", `PI account of ${$("pi-ispb").value} set to R$ ${$("pi-amount").value}`); }
+    catch (e) { $("pi-err").textContent = e.message; }
+  });
+  loadPI();
 }
 
 async function loadMessages(btn) {
@@ -664,10 +840,125 @@ async function addFault(btn) {
   });
 }
 async function clearFaults(btn) { await busy(btn, async () => { const { trace } = await api("POST", "/api/faults/clear"); event("ok", "Faults cleared", "", trace); loadFaults(); }); }
+async function loadBackoffice() {
+  $("bo-err").textContent = "";
+  const rows = async (id, path, cols, row) => {
+    try {
+      const { data } = await api("GET", path);
+      $(id).innerHTML = data.map(row).join("") || `<tr><td colspan="${cols}" class="hint">nothing waiting</td></tr>`;
+    } catch (e) { $("bo-err").textContent = e.message; }
+  };
+  await rows("bo-reports", "/api/ops/reports", 6, (r) => `<tr><td class="mono">${esc(r.id)}<br>${esc(r.transactionId)}</td><td>${esc(r.situation)}</td>
+    <td>${money(r.amountCents)}</td><td>${money(r.blockedCents)}</td><td>${esc(new Date(r.deadline).toLocaleString())}</td>
+    <td><button class="btn small" data-id="${esc(r.id)}" onclick="analyse(this, 'agree')">Agree</button>
+    <button class="btn small ghost" data-id="${esc(r.id)}" onclick="analyse(this, 'disagree')">Disagree</button></td></tr>`);
+  await rows("bo-book", "/api/ops/book-reports", 4, (p) => `<tr><td class="mono">${esc(p.paymentId)}</td><td>${esc(p.reason)}</td><td>${money(p.amountCents)}</td>
+    <td><button class="btn small" data-id="${esc(p.paymentId)}" onclick="resendBook(this)">Resend</button></td></tr>`);
+  await rows("bo-blocked", "/api/ops/accounts/blocked", 3, (a) => `<tr><td>${esc(a.branch)}</td><td>${esc(a.number)}</td><td>${esc(a.status)}</td></tr>`);
+}
+async function opsAction(btn, path, body, title) {
+  await busy(btn, async () => {
+    try { const { trace } = await api("POST", path, body); event("ok", title, "", trace); await loadBackoffice(); }
+    catch (e) { $("bo-err").textContent = e.message; }
+  });
+}
+function analyse(btn, verdict) {
+  const body = verdict === "agree" ? { fraudType: "SCAMMER_ACCOUNT", details: "back office" } : { details: "back office" };
+  opsAction(btn, `/api/ops/reports/${encodeURIComponent(btn.dataset.id)}/${verdict}`, body, `Report: ${verdict}`);
+}
+function resendBook(btn) { opsAction(btn, `/api/ops/book-reports/${encodeURIComponent(btn.dataset.id)}/resend`, undefined, "Report back in line"); }
+let OPERATIONS = [];
+const ANA_ID = "0a1b2c3d-0001-4000-8000-000000000001";
+const PIX_EXAMPLES = [
+  ["Charges (cob) of a period", "GET", "/cob?inicio=2026-01-01T00:00:00Z&fim=2030-01-01T00:00:00Z", ""],
+  ["Charge with a due date (cobv)", "PUT", "/cobv/simulador00000000000000000001", { calendario: { dataDeVencimento: "2030-01-10" }, devedor: { cpf: "39053344705", nome: "Carlos Mendes" }, valor: { original: "10.00" }, chave: "ana.souza@example.com" }],
+  ["Pix Saque", "POST", "/cob", { calendario: { expiracao: 3600 }, valor: { original: "0.00", retirada: { saque: { valor: "20.00", modalidadeAgente: "AGTEC", prestadorDoServicoDeSaque: "99000001" } } }, chave: "ana.souza@example.com" }],
+  ["Pix received", "GET", "/pix?inicio=2026-01-01T00:00:00Z&fim=2030-01-01T00:00:00Z", ""],
+  ["Devolution", "PUT", "/pix/{e2eid}/devolucao/dev1", { valor: "1.00" }],
+  ["Register a webhook", "PUT", "/webhook/ana.souza@example.com", { webhookUrl: "http://localhost:9999/hook" }],
+  ["Webhooks", "GET", "/webhook?inicio=2026-01-01T00:00:00Z&fim=2030-01-01T00:00:00Z", ""],
+  ["Recurrences", "GET", "/rec?inicio=2026-01-01T00:00:00Z&fim=2030-01-01T00:00:00Z", ""],
+];
+async function loadOperations() {
+  if (!$("op-account").value) $("op-account").value = ANA_ID;
+  if (OPERATIONS.length) return;
+  OPERATIONS = (await api("GET", "/api/wallet/rpc")).data;
+  $("op-name").innerHTML = OPERATIONS.map((o, i) => `<option value="${i}">${esc(o.service)} / ${esc(o.method)}</option>`).join("");
+  $("px-example").innerHTML = PIX_EXAMPLES.map((e, i) => `<option value="${i}">${esc(e[0])}</option>`).join("");
+  pickOperation(); pickPix();
+}
+function pickOperation() {
+  const body = Object.assign({}, OPERATIONS[$("op-name").value].request);
+  if ("account_id" in body) body.account_id = $("op-account").value;
+  $("op-body").value = JSON.stringify(body, null, 2);
+}
+function pickPix() {
+  const [, method, path, body] = PIX_EXAMPLES[$("px-example").value];
+  $("px-method").value = method; $("px-path").value = path; $("px-body").value = body ? JSON.stringify(body, null, 2) : "";
+}
+async function runOperation(btn) {
+  const op = OPERATIONS[$("op-name").value];
+  await busy(btn, async () => {
+    try {
+      const { data, trace } = await api("POST", `/api/wallet/rpc/${op.service}/${op.method}`, JSON.parse($("op-body").value || "{}"));
+      $("op-out").textContent = JSON.stringify(data, null, 2); event("ok", op.method, "", trace);
+    } catch (e) { $("op-out").textContent = e.message; event("bad", op.method, esc(e.message), e.trace); }
+  });
+}
+async function runPix(btn) {
+  await busy(btn, async () => {
+    try {
+      const text = $("px-body").value.trim();
+      const { data, trace } = await api("POST", "/api/wallet/pix", { account: $("op-account").value, method: $("px-method").value, path: $("px-path").value, body: text ? JSON.parse(text) : undefined });
+      $("px-out").textContent = data.status + "\n" + JSON.stringify(data.body, null, 2); event(data.status < 300 ? "ok" : "bad", `API Pix ${data.status}`, "", trace);
+    } catch (e) { $("px-out").textContent = e.message; }
+  });
+}
+async function loadScenarios() {
+  try {
+    const { data } = await api("GET", "/api/scenarios");
+    $("scenarios").innerHTML = data.map((s) => `<tr><td class="mono">${esc(s.name)} v${Number(s.version)}</td><td>${esc(s.title)}</td>
+      <td><button class="btn small" onclick="runScenario('${esc(s.name)}', this)">Run</button></td></tr>`).join("");
+  } catch (e) { $("scn-out").textContent = e.message; }
+}
+async function runScenario(name, btn) {
+  await busy(btn, async () => {
+    $("scn-out").textContent = "running " + name + "…";
+    try {
+      const { data } = await api("POST", `/api/scenarios/${name}`);
+      $("scn-out").textContent = (data.steps || []).join("\n") + (data.error ? "\nFAILED: " + data.error : "\ndone");
+    } catch (e) { $("scn-out").textContent = e.message; }
+    refresh();
+  });
+}
 async function resetMocks(btn) {
   if (!confirm("Put both mocks back to their seed data? Keys registered and SPI payments are dropped; the wallet's own data stays.")) return;
   await busy(btn, async () => { try { const { trace } = await api("POST", "/api/reset"); event("ok", "Both mocks are back to their seed", "", trace); } catch (e) { event("bad", "Reset failed", esc(e.message), e.trace); } refresh(); loadDictKeys(); });
 }
+
+// --- certificates ---
+async function loadCertificates() {
+  $("cert-err").textContent = "";
+  try {
+    const { data } = await api("GET", "/api/certificates");
+    $("certs").innerHTML = (data.certificates || []).map((c) => `<tr><td>${esc(c.ispb)}</td><td>${esc(c.file_code)}</td><td class="mono">${esc(c.serial)}</td>
+      <td>${new Date(c.not_after).toLocaleDateString()}</td><td>${esc(c.status)}</td>
+      <td>${c.status === "ativado" ? `<button data-serial="${esc(c.serial)}" onclick="proposeDeactivation(this)">Propose deactivation</button>` : ""}</td></tr>`).join("");
+    $("proposals").innerHTML = (data.proposals || []).map((p) => `<tr><td class="mono">${esc(p.serial)}</td><td>${esc(p.justification)}</td><td>${esc(p.status)}</td>
+      <td>${p.status === "pendente" ? `<button onclick="decideProposal(this, ${Number(p.id)}, 'approve')">Approve</button> <button onclick="decideProposal(this, ${Number(p.id)}, 'reject')">Reject</button>` : ""}</td></tr>`).join("");
+  } catch (e) { $("cert-err").textContent = e.message; }
+}
+async function certAction(btn, path, body, title) {
+  await busy(btn, async () => {
+    try { const { trace } = await api("POST", path, body); event("ok", title, "", trace); await loadCertificates(); }
+    catch (e) { $("cert-err").textContent = e.message; }
+  });
+}
+function proposeDeactivation(btn) {
+  const justification = prompt("Why should this certificate be deactivated?");
+  if (justification) certAction(btn, `/api/certificates/${encodeURIComponent(btn.dataset.serial)}/propose`, { justification }, "Deactivation proposed");
+}
+function decideProposal(btn, id, verb) { certAction(btn, `/api/proposals/${id}/${verb}`, {}, `Proposal ${id}: ${verb}`); }
 
 // --- presets ---
 const PAY = [
@@ -709,7 +1000,12 @@ function tabs() {
     if (t === "qr") loadQRKeys();
     if (t === "ops") loadSpiAccounts();
     if (t === "faults") loadFaults();
+    if (t === "scenarios") loadScenarios();
+    if (t === "all") loadOperations();
+    if (t === "backoffice") loadBackoffice();
     if (t === "messages") loadMessages();
+    if (t === "openfinance") loadOpenFinance();
+    if (t === "certs") loadCertificates();
     if (t === "grafana" && !$("dash").src) $("dash").src = CFG.grafana + "/d/pix-overview/pix-overview?kiosk&refresh=10s&from=now-30m&to=now";
   };
   $("tabs").onclick = (e) => e.target.dataset.t && show(e.target.dataset.t);
@@ -721,7 +1017,8 @@ function tabs() {
   try { CFG = (await api("GET", "/api/config")).data; } catch { }
   $("grafana-link").href = CFG.grafana + "/d/pix-overview/pix-overview";
   const opts = CFG.accounts.map((a) => `<option value="${a.ID}" data-number="${a.Number}">${esc(a.Name)}</option>`).join("");
-  for (const id of ["ov-account", "pay-account", "recv-account", "ret-account", "wk-account", "sq-account", "cob-account", "pq-account"]) $(id).innerHTML = opts;
+  for (const id of ["ov-account", "pay-account", "recv-account", "ret-account", "wk-account", "sq-account", "cob-account", "pq-account", "of-account"]) $(id).innerHTML = opts;
+  $("of-account").onchange = () => loadOpenFinance();
   presets(); opsTable(); tabs(); refresh();
   try { await loadSpiAccounts(); } catch { }
   setInterval(refresh, 5000);

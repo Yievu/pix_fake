@@ -39,6 +39,9 @@ service PaymentService {
 
   rpc GetPayment(GetPaymentRequest) returns (GetPaymentResponse);
 
+  // GetReceipt describes a payment of the account, with the tax ids of persons shown only in part.
+  rpc GetReceipt(GetReceiptRequest) returns (GetReceiptResponse);
+
   // ListPayments lists payments sent and received, newest first.
   rpc ListPayments(ListPaymentsRequest) returns (ListPaymentsResponse);
 
@@ -70,6 +73,21 @@ message ResolveKeyResponse {
   Payee payee = 2;
   // The payee is a customer of the wallet: the payment will not go through the SPI.
   bool book_transfer = 3;
+  // Absent when nothing speaks against the payment.
+  Risk risk = 4;
+}
+
+enum RiskLevel {
+  RISK_LEVEL_UNSPECIFIED = 0;
+  RISK_LEVEL_WARN = 1;    // show the payer
+  RISK_LEVEL_CONFIRM = 2; // CreatePayment needs acknowledge_risk
+  RISK_LEVEL_REFUSE = 3;  // CreatePayment refuses
+}
+
+message Risk {
+  RiskLevel level = 1;
+  // FRAUD_MARKER, REPORTED_PAYEE, NEW_KEY or UNUSUAL_AMOUNT.
+  repeated string reasons = 2;
 }
 
 message ResolveQRCodeRequest {
@@ -104,6 +122,7 @@ message ResolveQRCodeResponse {
   Withdrawal withdrawal = 12;
   // Of a composite code: accept it with AutomaticService.AcceptRecurrenceOffer.
   RecurrenceOffer recurrence = 13;
+  Risk risk = 14;
 }
 
 enum WithdrawalKind {
@@ -162,6 +181,8 @@ message CreatePaymentRequest {
   int64 amount_cents = 2;
   // Up to 140 characters.
   string message = 3;
+  // The payer saw the risk and pays anyway. It does not lift a refusal.
+  bool acknowledge_risk = 4;
 }
 
 message CreatePaymentResponse {
@@ -247,4 +268,22 @@ enum PaymentStatus {
   PAYMENT_STATUS_PENDING = 1;  // the amount is reserved
   PAYMENT_STATUS_SETTLED = 2;
   PAYMENT_STATUS_REJECTED = 3; // including timeout; the reserved amount went back
+}
+
+message GetReceiptRequest {
+  string payment_id = 1;
+}
+
+message Party {
+  string name = 1;
+  string tax_id = 2;
+  // ISPB.
+  string participant = 3;
+}
+
+message GetReceiptResponse {
+  // Status, amount, message, timestamps, EndToEndId and what was returned or why it failed.
+  Payment payment = 1;
+  Party payer = 2;
+  Party payee = 3;
 }

@@ -11,6 +11,7 @@ import (
 	"pixfake/wallet/internal/ledger"
 	"pixfake/wallet/internal/payment"
 	"pixfake/wallet/internal/pix"
+	"pixfake/wallet/internal/platform/clock"
 )
 
 var (
@@ -58,6 +59,12 @@ type Report struct {
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
+
+// AnalysisPeriod is how long the MED gives the receiving side to analyse a report.
+const AnalysisPeriod = 7 * 24 * time.Hour
+
+// Deadline is when the analysis of the report is due.
+func (r Report) Deadline() time.Time { return r.CreatedAt.Add(AnalysisPeriod) }
 
 type Refund struct {
 	ID              string
@@ -131,7 +138,7 @@ type Service struct {
 }
 
 func New(dict Directory, accounts Accounts, payments Payments, store Store, contact Contact) *Service {
-	return &Service{dict: dict, accounts: accounts, payments: payments, store: store, contact: contact, now: time.Now}
+	return &Service{dict: dict, accounts: accounts, payments: payments, store: store, contact: contact, now: clock.Now}
 }
 
 const listLimit = 200

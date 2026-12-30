@@ -15,6 +15,7 @@ import (
 	"pixfake/wallet/internal/med"
 	"pixfake/wallet/internal/payment"
 	"pixfake/wallet/internal/pix"
+	"pixfake/wallet/internal/platform/audit"
 	"pixfake/wallet/internal/platform/db/dbtest"
 )
 
@@ -258,7 +259,7 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	pool := dbtest.NewPool(t)
 	ctx := context.Background()
-	if _, err := pool.Exec(ctx, `INSERT INTO accounts (id, branch, number, holder_name, tax_id) VALUES ($1, '0001', '00123456', 'Ana', '52998224725')`, account); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO accounts (id, branch, number) VALUES ($1, '0001', '00123456')`, account); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO payments (id, account_id, direction, type, status, amount_cents, end_to_end_id, counterparty, created_at)
@@ -391,6 +392,20 @@ func TestAnalyse(t *testing.T) {
 	}
 	if n := e.sync(t); n != 0 {
 		t.Fatalf("the closed reports came back and %d were acted on", n)
+	}
+	// one row each, however many times the report was saved
+	trail, err := audit.Of(ctx, e.pool, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var results []any
+	for _, row := range trail {
+		if row.Action == audit.ReportAnalysed {
+			results = append(results, row.Details["result"])
+		}
+	}
+	if len(results) != 2 || results[0] != med.Agreed || results[1] != med.Disagreed {
+		t.Fatalf("audit of the analyses: %v", results)
 	}
 }
 

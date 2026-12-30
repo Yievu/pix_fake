@@ -22,7 +22,10 @@ The wallet talks to them as it would to the real thing: going live is a config c
 |------|------|------|
 | `mock/dict` | DICT API v2.13.0: keys, reconciliation, MED (reports, refunds, funds recovery), HTTP + XML | [README](mock/dict/README.md) |
 | `mock/spi` | SPI: ISO 20022 payments, returns, reports; tells the DICT what settled | [README](mock/spi/README.md) |
+| `mock/notification` | Stands in for a push, SMS and e-mail provider: keeps what it is asked to send | [README](mock/notification/README.md) |
+| `mock/openfinance` | The institution that holds a payer's account, in Open Finance: consents and payments, with the wallet as initiator | [README](mock/openfinance/README.md) |
 | `wallet` | The wallet: Go + gRPC, its own database, independent of the mocks; keys, MED, QR codes, Pix Agendado, Cobrança, Saque/Troco and Automático (as payer's and receiver's PSP) | [README](wallet/README.md) |
+| `mcp` | MCP server: an AI agent works on one account, with the person confirming payments | [README](mcp/README.md) |
 | `simulator` | A web page to drive every situation and watch it happen | [below](#simulator) |
 
 ```mermaid
@@ -51,7 +54,9 @@ make down
 
 | Target | |
 |--------|-|
+| `make up-wallet` | mocks and wallet, all in containers (the Compose profile `wallet`; `PKI_MODE=off` for no certificates). The whole stack needs more than 3 GB for Docker |
 | `make sim` | wallet API + worker + simulator on :8090 (after `make up`) |
+| `make scenario NAME=...` | runs a scenario on the running `make sim` (without NAME, lists them) |
 | `make setup` / `make reset` | only the mocks, seeded / back to the seed |
 | `make check` | closing test against `make setup` |
 | `make test` / `make test-integration` | unit tests / everything on PostgreSQL |
@@ -62,6 +67,9 @@ make down
 
 Ports: 8080 DICT (9080 admin) · 8081 SPI (9081 admin) · 5432/5433 mocks' PostgreSQL · 5434 wallet's PostgreSQL · 9090 wallet API · 8090
 simulator · 3000 Grafana · 4318 OTLP.
+
+Versions are tagged per component and listed in the [changelog](CHANGELOG.md); another project can run only the mocks
+from the published images ([guide](docs/integration-guide.md#running-only-the-mocks-in-your-project)).
 
 ## Simulator
 
@@ -94,18 +102,23 @@ the SPI's outcomes and the warnings and errors with their traces.
 
 ## What is simplified
 
-No ICP-Brasil certificates or XML signatures, and no mTLS unless `PKI_MODE=on make setup` (the DICT and SPI mocks then
-require a simulated client certificate, see their READMEs; the default stays `off` until the wallet's client side, phase 32.9): the caller is `X-Participant-ISPB` (DICT) or the `{ispb}` in the
-path (SPI). No real settlement or liquidity. Each mock lists its own simplifications.
+The security of the RSFN is simulated, not real: certificates of a local authority marked `SIMULATED - NOT ICP-BRASIL`,
+mTLS on the DICT and SPI mocks and XML signatures on what changes data. `make setup` and `make e2e` run with it;
+`PKI_MODE=off make setup` turns it off, and then the caller is just `X-Participant-ISPB` (DICT) or the `{ispb}` in the
+path (SPI), which is what plain `curl` and the examples of the integration guide expect. The wallet's own API takes the actor from a client certificate when `WALLET_SERVER_MTLS=on` (`make e2e` and `make sim` do; see `make pki-wallet`) and from a header otherwise. No real settlement or liquidity. Each mock lists its own simplifications.
 
 ## Layout
 
 ```
 mock/dict, mock/spi     the mocks, each with its own module, database and README
+mock/notification       the notification mock
+mock/openfinance        the Open Finance account holder mock
 wallet/                 the wallet; shares nothing with mock/
 simulator/              web page to drive and watch every situation (make sim)
+mcp/                    MCP server over the wallet's gRPC API
 e2e/                    closing tests of the two mocks together
 scripts/                e2e.sh, coverage.sh
+deploy/                 Kubernetes manifests, kind deployment and disaster recovery drill
 monitoring/             Grafana dashboards
 docs/                   architecture, integration guide, roadmap
 ```
@@ -117,7 +130,7 @@ docs/                   architecture, integration guide, roadmap
 - Bacen Pix API (OpenAPI): https://github.com/bacen/pix-api
 - ISO 20022 messages: https://www.iso20022.org/iso-20022-message-definitions
 
-Each mock keeps the spec it was built from in its `docs/`, with version and date.
+The versions followed and when each was read are in [`docs/specs.md`](docs/specs.md).
 
 ## License
 
