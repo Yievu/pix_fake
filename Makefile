@@ -10,7 +10,7 @@ SPI_ADMIN_URL  ?= http://localhost:9081
 STATICCHECK := honnef.co/go/tools/cmd/staticcheck@v0.8.2
 GOVULNCHECK := golang.org/x/vuln/cmd/govulncheck@v1.10.0
 
-.PHONY: pki pki-wallet pki-clean sim demo up test test-integration lint staticcheck vuln tidy proto-check e2e coverage setup down reset logs status check
+.PHONY: fuzz pki pki-wallet pki-clean sim demo up test test-integration lint staticcheck vuln tidy proto-check e2e coverage setup down reset logs status check
 
 demo: up ## one command for everything: the mocks and the wallet's database (make up), then the wallet + simulator on :8090 (make sim). Ctrl-C stops the wallet and the simulator; `make down` stops the rest
 	$(MAKE) sim
@@ -31,6 +31,9 @@ up: setup ## start everything: both mocks (make setup) and the wallet's own data
 
 test: ## unit and HTTP tests of both mocks and of the wallet (no database needed)
 	@for m in mock/dict mock/spi mock/sta wallet pki; do echo "==> $$m"; (cd $$m && go test -race ./...) || exit 1; done
+
+fuzz: ## every fuzz test, one at a time, for FUZZTIME each (default 20s), see scripts/fuzz.sh
+	@./scripts/fuzz.sh
 
 test-integration: ## all tests of both mocks and the wallet, including those on PostgreSQL (needs Docker; stop make setup first, the mocks share ports with it)
 	@for m in mock/dict mock/spi mock/sta wallet; do echo "==> $$m"; (cd $$m && $(MAKE) test-integration) || exit 1; done
