@@ -40,3 +40,9 @@ go.work.sum
 
 # The simulated PKI: certificates and private keys made by `make pki`
 /.pki/
+
+# load/run.sh results
+load/out/
+
+# binary of `go build` in mcp/
+/mcp/mcp

@@ -30,7 +30,10 @@ flowchart LR
 - The **API** handles user calls and sends orders.
 - The **worker** reads everything the SPI sends (results, incoming payments and returns, receipts) and runs the
   periodic jobs, the MED included: the DICT calls no one, so the wallet reads its lists.
-- The caller is `X-Participant-ISPB` in the DICT and the `{ispb}` of the path in the SPI; there is no mTLS.
+- With `PKI_MODE=on` (the default of `make setup`) each participant proves who it is with its client certificate (mTLS),
+  signs what changes data (XMLDSig) and checks what the Bacen signs; the certificates are published by the STA mock
+  ([profile](security/pki-profile.md)). With `off`, the caller is `X-Participant-ISPB` in the DICT and the `{ispb}` of
+  the path in the SPI.
 
 ## Paying a key of another bank
 
@@ -366,3 +369,55 @@ account (kind COMPANY when `tax_id` has 14 digits, else PERSON) and one `OWNER` 
 **Joint accounts and the seed.** The seed adds the joint account of Ana and Bruno (two owners, `0001/00456789`) and Eduarda, a delegate of the
 bakery with a ceiling of R$ 500,00 per payment, beside the three accounts that exist. `seed.Customers` runs after `seed.Run`
 and is idempotent. The existing three accounts keep the customers the migration made for them (same id as the account).
+
+## Controlled time (phase 25)
+
+Deadlines are tested by moving the clock, not by waiting. Every process runs on the real clock plus an offset, so time
+still passes after a move.
+
+| Process | How its clock is moved |
+|---------|------------------------|
+| DICT and SPI mocks | `POST /mock/clock` with `{"offset": "24h"}` or `{"instant": "2027-01-02T22:00:00Z"}`, `DELETE` to go back, `GET` to read; `POST /mock/reset` puts it back too |
+| Wallet `cmd/api` and `cmd/worker` | the offset in the `clock_offset` table, read every 200 ms: `go run ./cmd/clock set 24h`, the operator-only `ClockService`, or `WALLET_CLOCK_OFFSET` at startup |
+
+The wallet has its own clock and does not read the mocks': **move the three together**. The SPI refuses a payment whose
+`EndToEndId` is too far from its own time, so a wallet moved alone cannot pay through it.
+
+The wallet's clock can only move with `WALLET_CLOCK_CONTROL=true`, off by default and for development: without it
+`ClockService` is not served, `cmd/clock` refuses, and `WALLET_CLOCK_OFFSET` stops the process from starting.
+
+| Deadline | What sees the controlled time |
+|----------|-------------------------------|
+| SPI payment timeout | the SPI mock compares the order's age with its clock |
+| Charge due dates and expiry | the wallet's `cob`, and the SPI mock's `charge` for other banks' codes |
+| Claim resolution and completion | the DICT mock; the wallet's "lapsed" check |
+| MED reports, refunds and recoveries | the DICT mock's deadlines; the wallet's retry ages |
+| Scheduled payments and Pix Automático | the wallet worker's sweeps: what is due today on the controlled clock |
+| Night and daily limits, limit increases, velocity, risk | the wallet's ledger and payment services |
+
+**Stays real:** certificates, signatures and CRLs, access tokens, request timeouts, how often the worker runs, and the
+`DEFAULT now()` columns (the audit trail, ledger entry dates), so a moved clock does not rewrite when something was
+really recorded. A forward jump ages everything at once: sweeps of stale reservations and unsent payments act sooner.
+
+### Scenarios
+
+`simulator/scenarios` holds named, versioned walks written in Go. The simulator runs them (its Scenarios tab, or
+`make scenario NAME=...` with `make sim` up) and `make e2e` runs every one through the same code. Each starts and ends on
+the real time, one at a time. What one creates keeps the dates of the moved clock, so on a database that stays it lists
+as the newest until that date passes. The certificates of the simulated PKI keep real time, so their lifecycle tests still wait.
+
+## Back office (phase 28)
+
+`internal/backoffice` is the operators' HTTP API, served by `cmd/api` on its own port (`WALLET_BACKOFFICE_ADDR`, the
+loopback by default) and only when `WALLET_BACKOFFICE_OPERATORS` lists operators. It is plain HTTP with a bearer token
+per operator, enough for a machine-local tool; anything else needs TLS in front and the identity of phase 8.
+
+| Action | Role |
+|--------|------|
+| Read the queues, disagree with a report, resend a refused book-transfer report | analyst |
+| Agree with a report (the money goes back to the payer) | supervisor |
+
+The API, `cmd/med` and `cmd/reports` call the same services, and the audit row is written by the store in the
+transaction of the change, with `operator:<name>` or `cli` as the actor. The deadline of a report is 7 days after the
+wallet learned of it; the gauge `wallet.med.reports.due` counts those with 2 days or less and those past it.
+

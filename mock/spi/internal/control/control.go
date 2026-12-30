@@ -9,6 +9,7 @@
 //	GET    /mock/messages[?participant=&direction=in|out&limit=] the messages, with their XML
 //	POST   /mock/inbound/payments               a simulated bank pays an account of another participant
 //	POST   /mock/inbound/returns                a simulated bank returns a payment it received
+//	GET|POST|DELETE /mock/clock                 reads, moves ({"offset":"24h"} or {"instant":...}) or restores the clock
 //	POST   /mock/reset                          clears messages, payments and reports (accounts stay)
 //	GET    /mock/faults, POST /mock/faults, DELETE /mock/faults[/{id}]   make the API answer 429/503 or late
 package control
@@ -23,6 +24,7 @@ import (
 	"strconv"
 	"time"
 
+	"pixfake/mock/spi/internal/clock"
 	"pixfake/mock/spi/internal/fault"
 	"pixfake/mock/spi/internal/iso"
 	"pixfake/mock/spi/internal/pix"
@@ -54,13 +56,15 @@ func New(svc *spi.Service, store Backend, participants pix.Participants, faults 
 	if faults == nil {
 		faults = &fault.Set{}
 	}
-	return &Control{Svc: svc, Store: store, Participants: participants, Faults: faults, Now: time.Now}
+	return &Control{Svc: svc, Store: store, Participants: participants, Faults: faults, Now: clock.Now}
 }
 
 // Handler returns the routes, all under /mock/.
 func (c *Control) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /mock/accounts", c.accounts)
+	mux.HandleFunc("GET /mock/pi-accounts", c.piAccounts)
+	mux.HandleFunc("PUT /mock/pi-accounts/{ispb}", c.setPIAccount)
 	mux.HandleFunc("GET /mock/payments", c.payments)
 	mux.HandleFunc("GET /mock/payments/{id}", c.payment)
 	mux.HandleFunc("GET /mock/reports/{id}", c.report)
@@ -68,6 +72,9 @@ func (c *Control) Handler() http.Handler {
 	mux.HandleFunc("POST /mock/inbound/payments", c.inboundPayment)
 	mux.HandleFunc("POST /mock/inbound/returns", c.inboundReturn)
 	mux.HandleFunc("POST /mock/reset", c.reset)
+	mux.HandleFunc("GET /mock/clock", clock.Handler)
+	mux.HandleFunc("POST /mock/clock", clock.Handler)
+	mux.HandleFunc("DELETE /mock/clock", clock.Handler)
 	mux.HandleFunc("GET /mock/faults", c.listFaults)
 	mux.HandleFunc("POST /mock/faults", c.addFault)
 	mux.HandleFunc("DELETE /mock/faults", c.clearFaults)
@@ -258,6 +265,7 @@ func (c *Control) messages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Control) reset(w http.ResponseWriter, r *http.Request) {
+	clock.Set(0)
 	if err := c.Store.Reset(r.Context()); err != nil {
 		internal(w, err)
 		return
@@ -418,19 +426,21 @@ func (c *Control) inboundPayment(w http.ResponseWriter, r *http.Request) {
 		}
 		tx.SetWithdrawal(purpose, orDefault(wd.AgentMode, "AGTEC"), orDefault(wd.Facilitator, req.To), money(total-purchase), bought)
 	}
-	msgID := "M" + req.From + randomText(23)
-	body, err := iso.NewPacs008(req.From, pix.SPIISPB, msgID, iso.FormatTime(now), "HIGH", "PAGPRI", tx).Marshal()
+	// an indirect bank sends through its direct participant
+	sender := c.Participants.Direct(req.From)
+	msgID := "M" + sender + randomText(23)
+	body, err := iso.NewPacs008(sender, pix.SPIISPB, msgID, iso.FormatTime(now), "HIGH", "PAGPRI", tx).Marshal()
 	if err != nil {
 		internal(w, err)
 		return
 	}
 
 	// The order goes through the same path as one sent by a real participant: validation, forwarding, settlement.
-	if _, err := c.Svc.Receive(ctx, req.From, [][]byte{body}); err != nil {
+	if _, err := c.Svc.Originate(ctx, sender, body); err != nil {
 		internal(w, err)
 		return
 	}
-	c.answer(w, r, e2e, req.From)
+	c.answer(w, r, e2e, sender)
 }
 
 func (c *Control) payerAccount(r *http.Request, ispb, number string) (pix.Account, error) {
@@ -497,16 +507,16 @@ func (c *Control) inboundReturn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sender := orig.PayeeISPB
-	rtr := orDefault(req.ReturnID, c.newID("D", sender))
+	sender := c.Participants.Direct(orig.PayeeISPB)
+	rtr := orDefault(req.ReturnID, c.newID("D", orig.PayeeISPB))
 	now := iso.FormatTime(c.Now())
-	ret := iso.NewReturn(rtr, orig.EndToEndID, amount, reason, sender, orig.PayerISPB)
+	ret := iso.NewReturn(rtr, orig.EndToEndID, amount, reason, orig.PayeeISPB, orig.PayerISPB)
 	body, err := iso.NewPacs004(sender, pix.SPIISPB, "M"+sender+randomText(23), now, ret).Marshal()
 	if err != nil {
 		internal(w, err)
 		return
 	}
-	if _, err := c.Svc.Receive(ctx, sender, [][]byte{body}); err != nil {
+	if _, err := c.Svc.Originate(ctx, sender, body); err != nil {
 		internal(w, err)
 		return
 	}

@@ -58,12 +58,23 @@ func run(cfg config.Config, log *slog.Logger) error {
 	}
 
 	repo := postgres.NewRepository(pool)
-	svc := dict.NewService(repo)
+	claims := dict.NewClaimService(repo).WithPeriods(cfg.ClaimResolution, cfg.ClaimCompletion)
+	svc := dict.NewService(repo).WithClaims(claims)
 	faults := &fault.Set{}
-	api := httpapi.New(svc, log, pool.Ping).WithFaults(faults)
+	api := httpapi.New(svc, log, pool.Ping).WithFaults(faults).WithClaims(claims)
+	signingFaults := &pki.Faults{}
+	rotation := &pki.Rotation{STAURL: cfg.STAURL, NextCert: cfg.PKINextCert}
 	if cfg.Control {
 		reseed := func(ctx context.Context) error { _, err := svc.Seed(ctx, seed.Entries()); return err }
-		api.WithControl(control.New(repo, reseed, faults).WithTransactions(svc).Handler())
+		ctl := control.New(repo, reseed, faults).WithTransactions(svc).Handler()
+		if cfg.PKIMode {
+			mux := http.NewServeMux()
+			mux.Handle("/mock/signing", rotation)
+			mux.Handle("/mock/signing-faults", signingFaults)
+			mux.Handle("/mock/", ctl)
+			ctl = mux
+		}
+		api.WithControl(ctl)
 	}
 	srv := &http.Server{
 		Addr:              cfg.Addr,
@@ -78,11 +89,13 @@ func run(cfg config.Config, log *slog.Logger) error {
 	if cfg.PKIMode {
 		guard, err := pki.New(pki.Config{Root: cfg.PKIRoot, Intermediate: cfg.PKIInter, ServerCert: cfg.PKIServerCert,
 			ServerKey: cfg.PKIServerKey, STAURL: cfg.STAURL, STAToken: cfg.STAToken, Env: cfg.STAEnv,
+			SignCert: cfg.PKISignCert, SignKey: cfg.PKISignKey,
+			NextSignCert: cfg.PKINextCert, NextSignKey: cfg.PKINextKey, Rotation: rotation, Faults: signingFaults,
 			Refresh: cfg.PKIRefresh, MinRefresh: cfg.PKIMinRefresh})
 		if err != nil {
 			return err
 		}
-		api.WithAuth(guard)
+		api.WithAuth(guard).WithSignatures(guard)
 		srv.Handler = telemetry.Handler(api.APIHandler(), "dict-mock")
 		srv.TLSConfig = guard.TLSConfig()
 		go func() {

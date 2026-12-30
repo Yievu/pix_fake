@@ -43,6 +43,10 @@ func (f *fakeAuthorizer) Authorize(_ context.Context, actor, account string, act
 }
 
 var requestsByMethod = map[string]any{
+	"/wallet.v1.OpenFinanceService/CreateInitiation":    &walletv1.CreateInitiationRequest{AccountId: "acc-1"},
+	"/wallet.v1.OpenFinanceService/SubmitInitiation":    &walletv1.SubmitInitiationRequest{AccountId: "acc-1"},
+	"/wallet.v1.OpenFinanceService/GetInitiation":       &walletv1.GetInitiationRequest{AccountId: "acc-1"},
+	"/wallet.v1.OpenFinanceService/ListInitiations":     &walletv1.ListInitiationsRequest{AccountId: "acc-1"},
 	"/wallet.v1.AccountService/GetBalance":              &walletv1.GetBalanceRequest{AccountId: "acc-1"},
 	"/wallet.v1.AccountService/GetStatement":            &walletv1.GetStatementRequest{AccountId: "acc-1"},
 	"/wallet.v1.AutomaticService/ListAuthorizations":    &walletv1.ListAuthorizationsRequest{AccountId: "acc-1"},
@@ -53,9 +57,19 @@ var requestsByMethod = map[string]any{
 	"/wallet.v1.AutomaticService/CancelCharge":          &walletv1.CancelChargeRequest{AccountId: "acc-1"},
 	"/wallet.v1.AutomaticService/AcceptRecurrenceOffer": &walletv1.AcceptRecurrenceOfferRequest{AccountId: "acc-1"},
 	"/wallet.v1.ContestService/ListContests":            &walletv1.ListContestsRequest{AccountId: "acc-1"},
+	"/wallet.v1.AccountService/GetLimits":               &walletv1.GetLimitsRequest{AccountId: "acc-1"},
+	"/wallet.v1.AccountService/SetLimits":               &walletv1.SetLimitsRequest{AccountId: "acc-1"},
+	"/wallet.v1.ContactService/AddContact":              &walletv1.AddContactRequest{AccountId: "acc-1"},
+	"/wallet.v1.ContactService/ListContacts":            &walletv1.ListContactsRequest{AccountId: "acc-1"},
+	"/wallet.v1.ContactService/RemoveContact":           &walletv1.RemoveContactRequest{AccountId: "acc-1"},
 	"/wallet.v1.KeyService/RegisterKey":                 &walletv1.RegisterKeyRequest{AccountId: "acc-1"},
 	"/wallet.v1.KeyService/ListKeys":                    &walletv1.ListKeysRequest{AccountId: "acc-1"},
 	"/wallet.v1.KeyService/RemoveKey":                   &walletv1.RemoveKeyRequest{AccountId: "acc-1"},
+	"/wallet.v1.KeyService/ClaimKey":                    &walletv1.ClaimKeyRequest{AccountId: "acc-1"},
+	"/wallet.v1.KeyService/ListClaims":                  &walletv1.ListClaimsRequest{AccountId: "acc-1"},
+	"/wallet.v1.KeyService/ConfirmClaim":                &walletv1.ClaimRequest{AccountId: "acc-1"},
+	"/wallet.v1.KeyService/CancelClaim":                 &walletv1.ClaimRequest{AccountId: "acc-1"},
+	"/wallet.v1.KeyService/CompleteClaim":               &walletv1.ClaimRequest{AccountId: "acc-1"},
 	"/wallet.v1.PaymentService/ResolveKey":              &walletv1.ResolveKeyRequest{AccountId: "acc-1"},
 	"/wallet.v1.PaymentService/ResolveQRCode":           &walletv1.ResolveQRCodeRequest{AccountId: "acc-1"},
 	"/wallet.v1.PaymentService/CreateStaticQRCode":      &walletv1.CreateStaticQRCodeRequest{AccountId: "acc-1"},
@@ -81,7 +95,7 @@ func runWith(a Authorizer, o Owners, require bool, ctx context.Context, method s
 func TestEveryMethodIsAuthorizedOnAnAccountOrOnAnObject(t *testing.T) {
 	var all []string
 	for _, desc := range []grpc.ServiceDesc{
-		walletv1.AccountService_ServiceDesc, walletv1.AutomaticService_ServiceDesc, walletv1.ContestService_ServiceDesc,
+		walletv1.AccountService_ServiceDesc, walletv1.AutomaticService_ServiceDesc, walletv1.ContestService_ServiceDesc, walletv1.ContactService_ServiceDesc, walletv1.OpenFinanceService_ServiceDesc,
 		walletv1.KeyService_ServiceDesc, walletv1.PaymentService_ServiceDesc, walletv1.ScheduleService_ServiceDesc,
 	} {
 		for _, m := range desc.Methods {
@@ -267,6 +281,7 @@ var objectRequests = map[string][2]any{
 	"/wallet.v1.ContestService/CancelContest":  {&walletv1.CancelContestRequest{ContestId: "con-1"}, &walletv1.CancelContestRequest{ContestId: "con-2"}},
 	"/wallet.v1.PaymentService/CreatePayment": {
 		&walletv1.CreatePaymentRequest{ResolutionId: "res-1", AmountCents: 100}, &walletv1.CreatePaymentRequest{ResolutionId: "res-2", AmountCents: 100}},
+	"/wallet.v1.PaymentService/GetReceipt":    {&walletv1.GetReceiptRequest{PaymentId: "pay-1"}, &walletv1.GetReceiptRequest{PaymentId: "pay-2"}},
 	"/wallet.v1.PaymentService/GetPayment":    {&walletv1.GetPaymentRequest{PaymentId: "pay-1"}, &walletv1.GetPaymentRequest{PaymentId: "pay-2"}},
 	"/wallet.v1.PaymentService/ReturnPayment": {&walletv1.ReturnPaymentRequest{PaymentId: "pay-1", AmountCents: 100}, &walletv1.ReturnPaymentRequest{PaymentId: "pay-2", AmountCents: 100}},
 	"/wallet.v1.ScheduleService/GetScheduledPayment": {

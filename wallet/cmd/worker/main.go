@@ -13,6 +13,10 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"pixfake/wallet/internal/lifecycle"
+	"pixfake/wallet/internal/locrec"
+	"pixfake/wallet/internal/pixapi"
+	"pixfake/wallet/internal/webhook"
 	"sync"
 	"syscall"
 	"time"
@@ -22,9 +26,11 @@ import (
 	"pixfake/wallet/internal/cob"
 	"pixfake/wallet/internal/customer"
 	"pixfake/wallet/internal/med"
+	"pixfake/wallet/internal/notify"
 	"pixfake/wallet/internal/payment"
 	"pixfake/wallet/internal/pix"
 	"pixfake/wallet/internal/pixkey"
+	"pixfake/wallet/internal/platform/clock"
 	"pixfake/wallet/internal/platform/config"
 	"pixfake/wallet/internal/platform/db"
 	"pixfake/wallet/internal/platform/telemetry"
@@ -69,15 +75,24 @@ func main() {
 		os.Exit(1)
 	}
 	defer pool.Close()
+	if err := clock.Start(context.Background(), pool, cfg.ClockControl, cfg.ClockOffset); err != nil {
+		log.Error("clock", "err", err)
+		os.Exit(1)
+	}
 
-	accounts := customer.Ledger(pool)
+	accounts := customer.Ledger(pool).WithLimits(cfg.Limits)
 	dict := pix.NewDictClient(cfg.DictBaseURL, cfg.ISPB, clients.Dict...)
 	spi := pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB, clients.SPI...)
-	keys := pixkey.New(accounts, dict, pixkey.NewPostgres(pool), cfg.ISPB)
-	payments := payment.New(accounts, keys, dict, spi, payment.NewPostgres(pool), cfg.ISPB)
+	keyStore := pixkey.NewPostgres(pool)
+	keys := pixkey.New(accounts, dict, keyStore, cfg.ISPB).WithClaims(dict, keyStore)
+	payments := payment.New(accounts, keys, dict, spi, payment.NewPostgres(pool), cfg.ISPB).WithRisk(cfg.Risk)
 	// checks the charges of the pacs.008 QRDN the wallet receives; the worker serves no location, so there is no signer
 	payments.WithOwnCharges(cob.New(accounts, keys, payments, cob.NewPostgres(pool), nil, cfg.PublicHost, cfg.QRCity))
 	fraud := med.New(dict, accounts, payments, med.NewPostgres(pool), med.Contact{Email: cfg.MEDContactEmail, Phone: cfg.MEDContactPhone})
+	if err := fraud.ObserveDeadlines(); err != nil {
+		slog.Error("med metrics", "err", err)
+		os.Exit(1)
+	}
 	scheduled, err := schedule.New(accounts, schedule.NewPostgres(pool)).WithRunAt(cfg.ScheduleRunAt)
 	if err != nil {
 		slog.Error("WALLET_SCHEDULE_RUN_AT", "err", err)
@@ -91,15 +106,85 @@ func main() {
 	// ...and as the receiver's PSP: the answers to its customers' recurrences, and the pacs.008 AUTO that pay them
 	recurrences := automatic.NewReceiver(accounts, payments, spi, automatic.NewPostgres(pool), cfg.ISPB)
 	auto.WithReceiver(recurrences)
+	// confirmations with no request: the journeys of a composite QR code of the wallet's customers
+	recurrences.WithJourneys(locrec.New(locrec.NewPostgres(pool), automatic.NewPostgres(pool),
+		cob.New(accounts, keys, payments, cob.NewPostgres(pool), nil, cfg.PublicHost, cfg.QRCity), nil, cfg.PublicHost, cfg.QRCity, cfg.ISPB))
 	payments.WithMessages(auto).WithRecurringCharges(recurrences)
 	scheduled.Handle(automatic.Kind, auto)
+
+	hookOptions, err := channel.WebhookOptions(cfg)
+	if err != nil {
+		slog.Error("webhook certificates", "err", err)
+		os.Exit(1)
+	}
+	hooks := webhook.New(webhook.NewPostgres(pool), keys, hookOptions).WithRender(func(ctx context.Context, id string) ([]byte, error) {
+		p, err := payments.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		returns, err := payments.ReturnsOf(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return pixapi.CallbackBody(p, returns)
+	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	slog.Info("worker started", "spi", cfg.SPIBaseURL, "ispb", cfg.ISPB)
 	var wg sync.WaitGroup
-	wg.Add(4)
+	wg.Add(6)
+	if cfg.NotificationURL != "" {
+		notifications := notify.New(pool, cfg.NotificationURL)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tick := time.NewTicker(time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					sweep(ctx, "notifications", notifications.Sweep)
+				}
+			}
+		}()
+	}
+	go func() {
+		defer wg.Done()
+		// docs/security/data-retention.md: the periods are years and days, an hour late is on time
+		tick := time.NewTicker(time.Hour)
+		defer tick.Stop()
+		for {
+			if changed, err := lifecycle.Sweep(ctx, pool, clock.Now()); err != nil && ctx.Err() == nil {
+				slog.Warn("job failed", "job", "retention", "err", err)
+			} else if len(changed) > 0 {
+				slog.Info("personal data no longer kept", "rows", changed)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if err := hooks.Sweep(ctx); err != nil && ctx.Err() == nil {
+					slog.Warn("job failed", "job", "webhooks", "err", err)
+				}
+			}
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		if err := payments.Consume(ctx, spi); err != nil {
@@ -125,6 +210,8 @@ func main() {
 				sweep(ctx, "med-returns", fraud.ProcessRefunds)
 				sweep(ctx, "med-contests", fraud.SyncContests)
 				sweep(ctx, "med-events", fraud.SyncEvents)
+				sweep(ctx, "claims", keys.SweepClaims)
+				sweep(ctx, "limits", accounts.ApplyLimits)
 			}
 		}
 	}()

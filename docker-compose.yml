@@ -49,6 +49,38 @@ services:
       timeout: 3s
       retries: 15
 
+  postgres-notification:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: notification
+      POSTGRES_PASSWORD: notification
+      POSTGRES_DB: notification
+    ports:
+      - "5436:5432"
+    volumes:
+      - notification-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notification -d notification"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  postgres-openfinance:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: openfinance
+      POSTGRES_PASSWORD: openfinance
+      POSTGRES_DB: openfinance
+    ports:
+      - "5437:5432"
+    volumes:
+      - openfinance-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openfinance -d openfinance"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
   dict:
     build: ./mock/dict
     environment:
@@ -56,11 +88,15 @@ services:
       DICT_DATABASE_URL: postgres://dict:dict@postgres-dict:5432/dict?sslmode=disable
       DICT_CONTROL: ${DICT_CONTROL:-on}
       DICT_ADMIN_ADDR: ":9080"
-      PKI_MODE: ${PKI_MODE:-off}
+      PKI_MODE: ${PKI_MODE:-on}
       PKI_ROOT: /pki/root.pem
       PKI_INTERMEDIATE: /pki/intermediate.pem
       PKI_SERVER_CERT: /pki/dict-server-chain.pem
       PKI_SERVER_KEY: /pki/keys/dict-server.key
+      PKI_SIGN_CERT: /pki/certs/bc-sign.pem
+      PKI_SIGN_KEY: /pki/keys/bc-sign.key
+      PKI_SIGN_NEXT_CERT: /pki/certs/bc-sign-next.pem
+      PKI_SIGN_NEXT_KEY: /pki/keys/bc-sign-next.key
       STA_URL: http://sta:8082
       STA_TOKEN: dev-proponent
       STA_ENV: ${STA_ENV:-t}
@@ -90,16 +126,22 @@ services:
       SPI_DATABASE_URL: postgres://spi:spi@postgres-spi:5432/spi?sslmode=disable
       SPI_CONTROL: ${SPI_CONTROL:-on}
       SPI_ADMIN_ADDR: ":9081"
-      PKI_MODE: ${PKI_MODE:-off}
+      PKI_MODE: ${PKI_MODE:-on}
       PKI_ROOT: /pki/root.pem
       PKI_INTERMEDIATE: /pki/intermediate.pem
       PKI_SERVER_CERT: /pki/spi-server-chain.pem
       PKI_SERVER_KEY: /pki/keys/spi-server.key
+      SPI_QR_ADDR: ":8443"
+      SPI_QR_CERT: /pki/spi-qr-chain.pem
+      SPI_QR_KEY: /pki/keys/spi-qr.key
+      PKI_SIM_DIR: /pki
       STA_URL: http://sta:8082
       STA_TOKEN: dev-proponent
       STA_ENV: ${STA_ENV:-t}
       # The DICT is told of every settled payment, so the MED can take reports and refunds on it. Empty tells no one.
       SPI_DICT_URL: ${SPI_DICT_URL-http://dict:9080}
+      # with PKI_MODE=on the QR code locations are the HTTPS site spi-h:8443 (make setup sets this)
+      SPI_PUBLIC_URL: ${SPI_PUBLIC_URL:-http://localhost:8081}
       # How long a payment waits for the receiving participant (the Pix limit is 40 seconds), and how long a read
       # waits for a message before answering that there is none.
       SPI_TIMEOUT: ${SPI_TIMEOUT:-40s}
@@ -114,6 +156,7 @@ services:
     ports:
       - "8081:8081"
       - "9081:9081"
+      - "8443:8443"
     depends_on:
       postgres-spi:
         condition: service_healthy
@@ -151,6 +194,40 @@ services:
       timeout: 3s
       retries: 15
 
+  # The notification mock: keeps what the wallet asked to tell its users, and sends nothing.
+  notification:
+    build: ./mock/notification
+    environment:
+      NOTIFICATION_DATABASE_URL: postgres://notification:notification@postgres-notification:5432/notification?sslmode=disable
+    # no authentication: this machine only
+    ports:
+      - "127.0.0.1:8083:8083"
+    depends_on:
+      postgres-notification:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8083/healthz >/dev/null"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  # The Open Finance mock: the institution that holds the payer's account, for the wallet as payment initiator.
+  openfinance:
+    build: ./mock/openfinance
+    environment:
+      OPENFINANCE_DATABASE_URL: postgres://openfinance:openfinance@postgres-openfinance:5432/openfinance?sslmode=disable
+    # a static token and an open control API: this machine only
+    ports:
+      - "127.0.0.1:8084:8084"
+    depends_on:
+      postgres-openfinance:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8084/healthz >/dev/null"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
   # Grafana with Prometheus (metrics), Loki (logs) and Tempo (traces) behind an OpenTelemetry collector, in one image
   # meant for development. The wallet, run with go run, sends to localhost:4318.
   lgtm:
@@ -174,8 +251,74 @@ services:
       retries: 3
       start_period: 3m
 
+  # The wallet, only with --profile wallet (make up-wallet). Without it, run it from the source (make sim, make up).
+  wallet-api:
+    build: ./wallet
+    image: pixfake-wallet
+    profiles: [wallet]
+    environment: &wallet-env
+      PKI_MODE: ${PKI_MODE:-on}
+      WALLET_DATABASE_URL: postgres://wallet:wallet@postgres-wallet:5432/wallet?sslmode=disable
+      WALLET_QR_ADDR: ":9092"
+      WALLET_PUBLIC_HOST: wallet-h:9092
+      WALLET_NOTIFICATION_URL: http://notification:8083
+      WALLET_OPENFINANCE_URL: http://openfinance:8084/open-banking/payments/v4
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+    volumes:
+      - ./.pki:/pki:ro
+    networks:
+      default:
+        aliases:
+          - wallet-h
+    # the caller's identity is a header (no client certificate here): this machine only
+    ports:
+      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:9091:9091"
+      - "127.0.0.1:9092:9092"
+    depends_on:
+      postgres-wallet:
+        condition: service_healthy
+      dict:
+        condition: service_healthy
+      spi:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 9090 && nc -z localhost 9091"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  wallet-worker:
+    image: pixfake-wallet
+    profiles: [wallet]
+    command: ["worker"]
+    environment: *wallet-env
+    volumes:
+      - ./.pki:/pki:ro
+    depends_on:
+      wallet-api:
+        condition: service_healthy
+
+  postgres-wallet:
+    image: postgres:17-alpine
+    profiles: [wallet]
+    environment:
+      POSTGRES_USER: wallet
+      POSTGRES_PASSWORD: wallet
+      POSTGRES_DB: wallet
+    volumes:
+      - wallet-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wallet -d wallet"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
 volumes:
+  wallet-pgdata:
   lgtm-data:
   dict-pgdata:
   spi-pgdata:
   sta-pgdata:
+  notification-pgdata:
+  openfinance-pgdata:

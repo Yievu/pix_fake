@@ -75,7 +75,8 @@ func dialWallet(t *testing.T, who string) *grpc.ClientConn {
 	if cfg := clientTLS(t, who); cfg != nil {
 		creds = credentials.NewTLS(cfg)
 	}
-	conn, err := grpc.NewClient(os.Getenv("WALLET_E2E_GRPC_ADDR"), grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(os.Getenv("WALLET_E2E_GRPC_ADDR"), grpc.WithTransportCredentials(creds),
+		grpc.WithDisableServiceConfig()) // no TXT lookup, which some networks take seconds to answer
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +87,7 @@ func dialWallet(t *testing.T, who string) *grpc.ClientConn {
 // rawHTTPClient is the HTTP client of who for the API Pix with no token ("" presents no certificate).
 func rawHTTPClient(t *testing.T, who string) *http.Client {
 	t.Helper()
-	c := &http.Client{Transport: &http.Transport{TLSClientConfig: clientTLS(t, who)}}
+	c := &http.Client{Transport: contractTransport{&http.Transport{TLSClientConfig: clientTLS(t, who)}}}
 	t.Cleanup(c.CloseIdleConnections)
 	return c
 }
@@ -157,7 +158,7 @@ func (e env) asCustomer(t *testing.T, name string) env {
 // dialPlain opens a gRPC connection in plain text, to see that the wallet does not answer it.
 func dialPlain(t *testing.T) *grpc.ClientConn {
 	t.Helper()
-	conn, err := grpc.NewClient(os.Getenv("WALLET_E2E_GRPC_ADDR"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(os.Getenv("WALLET_E2E_GRPC_ADDR"), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableServiceConfig())
 	if err != nil {
 		t.Fatal(err)
 	}

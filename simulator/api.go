@@ -22,10 +22,12 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"pixfake/simulator/scenarios"
 	walletv1 "pixfake/wallet/gen/wallet/v1"
 )
 
 type sim struct {
+	world    scenarios.World
 	cfg      config
 	http     *http.Client
 	accounts walletv1.AccountServiceClient
@@ -36,8 +38,10 @@ type sim struct {
 
 func newSim(cfg config, conn *grpc.ClientConn, client *http.Client) *sim {
 	return &sim{
-		cfg:      cfg,
-		http:     client,
+		cfg:  cfg,
+		http: client,
+		world: scenarios.World{Wallet: conn, SPI: cfg.SPI,
+			DICT: scenarios.DICT{URL: cfg.DICT, APIURL: cfg.DICTAPI, PKIDir: cfg.PKIDir, ServerName: cfg.DICTServerName}},
 		accounts: walletv1.NewAccountServiceClient(conn),
 		keys:     walletv1.NewKeyServiceClient(conn),
 		payments: walletv1.NewPaymentServiceClient(conn),
@@ -48,6 +52,13 @@ func newSim(cfg config, conn *grpc.ClientConn, client *http.Client) *sim {
 func (s *sim) routes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/config", s.config)
 	m.HandleFunc("GET /api/status", s.status)
+	m.HandleFunc("GET /api/scenarios", s.scenarioList)
+	m.HandleFunc("GET /api/wallet/rpc", s.operations)
+	m.HandleFunc("POST /api/wallet/rpc/{service}/{method}", s.operate)
+	m.HandleFunc("POST /api/wallet/pix", s.pixOperate)
+	m.HandleFunc("GET /api/ops/", s.ops)
+	m.HandleFunc("POST /api/ops/", s.ops)
+	m.HandleFunc("POST /api/scenarios/{name}", s.scenarioRun)
 
 	m.HandleFunc("GET /api/wallet/accounts", s.walletAccounts)
 	m.HandleFunc("GET /api/wallet/accounts/{id}/payments", s.walletPayments)
@@ -66,11 +77,23 @@ func (s *sim) routes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/wallet/reports", s.walletReports)
 	m.HandleFunc("POST /api/wallet/reports/{id}/resend", s.walletResendReport)
 
+	m.HandleFunc("GET /api/notifications", s.proxy(s.cfg.Notification, "/mock/notifications"))
+	m.HandleFunc("POST /api/notifications/faults", s.forward(s.cfg.Notification, "/mock/faults"))
+	// the account holder of Open Finance: the wallet's side is its OpenFinanceService, through /api/wallet/rpc
+	m.HandleFunc("POST /api/openfinance/authorise", s.forward(s.cfg.OpenFinance, "/mock/consents/authorise"))
+	m.HandleFunc("POST /api/openfinance/reject", s.forward(s.cfg.OpenFinance, "/mock/consents/reject"))
+	m.HandleFunc("POST /api/openfinance/status", s.forward(s.cfg.OpenFinance, "/mock/payments/status"))
+	m.HandleFunc("GET /api/spi/pi-accounts", s.proxy(s.cfg.SPI, "/mock/pi-accounts"))
+	m.HandleFunc("PUT /api/spi/pi-accounts/{ispb}", s.setPIAccount)
 	m.HandleFunc("GET /api/spi/accounts", s.proxy(s.cfg.SPI, "/mock/accounts"))
 	m.HandleFunc("GET /api/spi/payments", s.proxy(s.cfg.SPI, "/mock/payments"))
 	m.HandleFunc("GET /api/spi/messages", s.proxy(s.cfg.SPI, "/mock/messages"))
 	m.HandleFunc("POST /api/spi/pay", s.forward(s.cfg.SPI, "/mock/inbound/payments"))
 	m.HandleFunc("POST /api/spi/return", s.forward(s.cfg.SPI, "/mock/inbound/returns"))
+
+	m.HandleFunc("GET /api/certificates", s.certificates)
+	m.HandleFunc("POST /api/certificates/{serial}/propose", s.propose)
+	m.HandleFunc("POST /api/proposals/{id}/{verb}", s.decide)
 
 	m.HandleFunc("GET /api/dict/keys", s.proxy(s.cfg.DICT, "/mock/entries"))
 	m.HandleFunc("POST /api/dict/keys", s.dictCreate)
@@ -193,6 +216,22 @@ func (s *sim) proxy(base, path string) http.HandlerFunc {
 }
 
 // forward passes a JSON action to a mock's control API.
+// setPIAccount gives a participant a balance in the SPI, so orders beyond it are refused (AM04).
+func (s *sim) setPIAccount(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := ctxFor(r)
+	defer cancel()
+	in, _ := io.ReadAll(io.LimitReader(r.Body, 1<<10))
+	code, body, err := s.call(ctx, http.MethodPut, s.cfg.SPI+"/mock/pi-accounts/"+neturl.PathEscape(r.PathValue("ispb")), in,
+		map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}
+
 func (s *sim) forward(base, path string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := ctxFor(r)
@@ -231,10 +270,12 @@ func (s *sim) status(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.health.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
 	writeJSON(w, http.StatusOK, map[string]bool{
-		"dict":    up(s.cfg.DICT + "/healthz"),
-		"spi":     up(s.cfg.SPI + "/healthz"),
-		"wallet":  err == nil && res.Status == grpc_health_v1.HealthCheckResponse_SERVING,
-		"grafana": up(s.cfg.Grafana + "/api/health"),
+		"dict":         up(s.cfg.DICT + "/healthz"),
+		"spi":          up(s.cfg.SPI + "/healthz"),
+		"wallet":       err == nil && res.Status == grpc_health_v1.HealthCheckResponse_SERVING,
+		"grafana":      up(s.cfg.Grafana + "/api/health"),
+		"notification": up(s.cfg.Notification + "/healthz"),
+		"openfinance":  up(s.cfg.OpenFinance + "/healthz"),
 	})
 }
 
@@ -632,8 +673,7 @@ func (s *sim) dictCreate(w http.ResponseWriter, r *http.Request) {
 	})
 	ctx, cancel := ctxFor(r)
 	defer cancel()
-	code, out, err := s.call(ctx, http.MethodPost, s.cfg.DICT+"/api/v2/entries", body,
-		map[string]string{"Content-Type": "application/xml", "X-Participant-ISPB": in.Participant})
+	code, out, err := s.dictCall(ctx, "/api/v2/entries", body, in.Participant)
 	s.dictAnswer(w, code, out, err)
 }
 
@@ -651,8 +691,7 @@ func (s *sim) dictRemove(w http.ResponseWriter, r *http.Request) {
 	}{Key: in.Key, Participant: in.Participant, Reason: "USER_REQUESTED"})
 	ctx, cancel := ctxFor(r)
 	defer cancel()
-	code, out, err := s.call(ctx, http.MethodPost, s.cfg.DICT+"/api/v2/entries/"+urlKey(in.Key)+"/delete", body,
-		map[string]string{"Content-Type": "application/xml", "X-Participant-ISPB": in.Participant})
+	code, out, err := s.dictCall(ctx, "/api/v2/entries/"+urlKey(in.Key)+"/delete", body, in.Participant)
 	s.dictAnswer(w, code, out, err)
 }
 

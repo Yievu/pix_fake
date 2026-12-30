@@ -30,7 +30,7 @@ Metrics of its own: `spi.payments.finalized`, `spi.orders.refused`, `spi.dict.no
 
 ## mTLS (`PKI_MODE=on`, phase 32.4)
 
-With `PKI_MODE=off` (the default) nothing changes. With `on` the API listener (`SPI_ADDR`) serves HTTPS, TLS 1.2 or
+With `PKI_MODE=off` (the default of the program; `make setup` turns it on) there is no TLS. With `on` the API listener (`SPI_ADDR`) serves HTTPS, TLS 1.2 or
 later, and **requires a client certificate**; `/healthz`, `/mock` (the control API), the sites move to a plain HTTP listener on
 `SPI_ADMIN_ADDR` (default `:9081`; in compose `8081` for the API and `9081` for the admin, both published).
 `SPI_ADMIN_ADDR` also works with `off`: it adds that listener without removing anything from the API one.
@@ -53,7 +53,7 @@ The caller's ISPB comes **only** from the certificate. A different `{ispb}` in t
 
 | Variable | Default | |
 |---|---|---|
-| `PKI_MODE` | `off` | `on` turns mTLS on (compose: `PKI_MODE=on make setup`; the compose default is `off` until the wallet's client side exists, phase 32.9) |
+| `PKI_MODE` | `off` | `on` turns mTLS on (in compose it is `on` unless `PKI_MODE=off make setup`) |
 | `SPI_ADMIN_ADDR` | empty; `:9081` with `PKI_MODE=on` | the plain listener |
 | `PKI_ROOT`, `PKI_INTERMEDIATE` | `.pki/root.pem`, `.pki/intermediate.pem` | the simulated chain (a bundle in `PKI_ROOT` also works) |
 | `PKI_SERVER_CERT`, `PKI_SERVER_KEY` | `.pki/spi-server-chain.pem`, `.pki/keys/spi-server.key` | this service's certificate followed by the intermediate, and its key |
@@ -120,9 +120,10 @@ sequenceDiagram
   `OrgnlInstrId`. The SPI rejects `DT05` (over 90 days), `AG13` (return of a return) and `CH16` (original missing, not
   settled, or not received by the sender); the receiver can reject `AM09` (returns above the original). The MED
   reasons follow the same rules.
-- **Reports (`trck.002`)** record transactions settled outside the SPI (book transfers), one `camt.025` per transaction:
-  `ACPT`, or `RJCT` with `FF08` (over 30 days or in the future), `AM01`, `RC09`/`RC10`, `AG01` (`BOK2`), `AM18`, `DT02`,
-  `ED05`. Reporting twice is accepted.
+- **Reports (`trck.002`)** record transactions settled outside the SPI (book transfers), one `camt.025` per transaction.
+  A direct participant also reports for its indirect ones, and `BOK2` is accepted between participants that settle in the
+  same PI account. The answer is `ACPT`, or `RJCT` with `FF08` (over 30 days or in the future), `AM01`, `RC09`/`RC10`,
+  `AG01` (`BOK2` between different PI accounts), `AM18`, `DT02`, `ED05`. Reporting twice is accepted.
 - A message the SPI can't process gets an `admi.002` naming its `PI-ResourceId`.
 
 ## The DICT learns what settles
@@ -262,6 +263,7 @@ account (or another branch) is `AC03`, a holder document that differs from the a
 | Wallet `99000001` | `00123456` `CACC`, `00234567` `SVGS`, `00345678` `CACC` | Ana Souza, Bruno Lima, Padaria Pão Quente | the wallet decides |
 | Banco Alfa `99000002` | `00456789` `CACC` | Carlos Mendes | accepts |
 | Banco Beta `99000003` | `00567890` `TRAN`, `00678901` `CACC` | Daniela Rocha, Mercadinho do Zé | accepts |
+| Banco Gama `99000004` (indirect) | `00789012` `CACC` | Paula Gomes | accepts |
 | Banco Alfa | `00900001` `CACC` | Eduardo Teixeira | `AC07` (closed) |
 | Banco Alfa | `00900002` `SVGS` | Fernanda Alves | `AC06` (blocked) |
 | Banco Beta | `00900003` `TRAN` | Gustavo Pires | never answers: `AB03` after the timeout |
@@ -303,20 +305,42 @@ hits them as well. `/mock/` and `/healthz` are never affected.
 
 ## Simplifications
 
-- No signatures; without `PKI_MODE=on` the `{ispb}` in the path is the only identification.
-- The QR code locations are served over plain HTTP, with no certificate: their JWS has no `x5t`, and the key comes from
-  the `jku` alone.
+- With `PKI_MODE=off` the `{ispb}` in the path is the only identification and nothing is signed.
+- With `PKI_MODE=off` the QR code locations are plain HTTP and their JWS carries no certificate: the key comes from the
+  `jku` alone.
 - One port and one queue per participant (no primary/secondary split); parallel streams may see the same messages, so
   dedupe by `ResourceId`.
-- Orders are processed inside the sender's `POST`. No Conta PI balances (no `AM04`), no 6-stream limit, no rate limit
-  of its own, no `Host` check. `MsgId` repeats aren't checked.
+- Orders are processed inside the sender's `POST`. No 6-stream limit, no rate limit of its own, no `Host` check.
+  `MsgId` repeats aren't checked.
+- PI accounts: no liquidity transfers from the STR, no remuneration, no minimum operating balance, no statement of
+  entries (`camt.052`, `camt.054`).
+
+## Direct and indirect participants (phase 14)
+
+`GET /mock/pi-accounts` lists the direct ones: the wallet (`99000001`), Banco Alfa (`99000002`) and Banco Beta
+(`99000003`). Banco Gama (`99000004`) is indirect and settles through Banco Alfa, as in the flows of the manual
+(Fluxos, 3.2 to 3.4): it has no PI account and no connection to the SPI. Banco Alfa sends its orders and returns and
+receives its statuses, and the money moves in Banco Alfa's account. Between an indirect participant and the one that
+settles for it, nothing moves and no funds are needed. Pix Automático with an indirect participant is not simulated.
+
+## PI accounts (Conta PI, phase 13)
+
+Resolução BCB 195: the SPI settles each order on its own and at once (real-time gross settlement, every hour of every
+day), blocks the amount when it accepts the order (art. 36 §2) and refuses for good one the available balance does not
+cover (art. 36 §4), with `AM04`. There is no queue, netting or settlement window.
+
+Every participant starts with a balance large enough never to run out. `PUT /mock/pi-accounts/{ispb}`
+`{"balance_cents": 1000}` sets one, `GET /mock/pi-accounts` reads them all, and `POST /mock/reset` removes them. A
+participant reads its own with a `camt.060` (`camt.053`, balance `CSA`), now or at the end of a previous day, answered
+with a `camt.053`: available (`SADP`) and blocked (`SABK`). The balances are computed from the payments, so they cannot
+drift from them.
 
 ## Specification source
 
-The SPI has no OpenAPI file: it's PDF manuals plus the message catalog (XSD), downloaded from bcb.gov.br on 2026-11-14
-and kept in [`docs/`](docs/): Interfaces 1.12, Fluxos 2.1, Tempos 7.0, and the catalog in
+The SPI has no OpenAPI file: it's PDF manuals plus the message catalog (XSD), downloaded from bcb.gov.br (dates in
+[`docs/specs.md`](../../docs/specs.md)) and kept in [`docs/`](docs/): Interfaces 1.12, Fluxos 2.1, Tempos 7.0, and the catalog in
 [`docs/catalog/`](docs/catalog/README.md). The Manual de Padrões para Iniciação do Pix 2.10.0 (QR codes; Instrução
-Normativa BCB nº 769, of 2026-08-19) was downloaded on 2026-12-04. SHA-256, to notice when Bacen replaces a file:
+Normativa BCB nº 769, of 2026-08-19) too. SHA-256, to notice when Bacen replaces a file:
 
 ```
 913d7f0a8274c1e86aa7b3990021a83fb5a20fb003c85414af71b42ecb779fa9  Manual-das-Interfaces-de-Comunicacao-1.12.pdf

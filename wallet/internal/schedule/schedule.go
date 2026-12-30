@@ -18,6 +18,7 @@ import (
 
 	"pixfake/wallet/internal/ledger"
 	"pixfake/wallet/internal/payment"
+	"pixfake/wallet/internal/platform/clock"
 )
 
 var (
@@ -60,6 +61,8 @@ const (
 	ReasonKeyNotFound       = "KEY_NOT_FOUND"
 	ReasonInsufficientFunds = "INSUFFICIENT_FUNDS"
 	ReasonAccountNotActive  = "ACCOUNT_NOT_ACTIVE"
+	ReasonLimitExceeded     = "LIMIT_EXCEEDED"
+	ReasonRiskRefused       = "RISK_REFUSED"
 	ReasonInvalid           = "INVALID"
 	// the executor kept failing with an unexpected error, MaxTries times
 	ReasonError = "ERROR"
@@ -189,7 +192,7 @@ func New(accounts Accounts, store Store) *Service {
 	}
 	return &Service{
 		accounts: accounts, store: store, executors: map[Kind]Executor{}, loc: loc, runAt: 6 * time.Hour,
-		lease: 2 * time.Minute, retryAfter: time.Minute, batch: 20, now: time.Now,
+		lease: 2 * time.Minute, retryAfter: time.Minute, batch: 20, now: clock.Now,
 	}
 }
 

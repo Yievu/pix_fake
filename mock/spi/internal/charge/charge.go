@@ -6,6 +6,7 @@ package charge
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"pixfake/mock/spi/internal/clock"
 	"pixfake/mock/spi/internal/pix"
 )
 
@@ -115,15 +117,16 @@ type Service struct {
 	owners       KeyOwner // nil: any key is taken
 	now          func() time.Time
 
-	mu   sync.Mutex
-	keys map[string]*signer // one signing key per simulated bank, made on first use
+	mu    sync.Mutex
+	keys  map[string]*signer // one signing key per simulated bank, made on first use
+	certs func(participant string) (*rsa.PrivateKey, [][]byte, error)
 }
 
 // New serves charges at base, the mock's public URL ("http://localhost:8081"). The BR Code carries it without the
 // scheme, as the manual asks.
 func New(store Store, accounts pix.AccountStore, participants pix.Participants, base string) *Service {
 	return &Service{
-		store: store, accounts: accounts, participants: participants, base: strings.TrimSuffix(base, "/"), now: time.Now,
+		store: store, accounts: accounts, participants: participants, base: strings.TrimSuffix(base, "/"), now: clock.Now,
 		keys: map[string]*signer{},
 	}
 }
@@ -136,6 +139,11 @@ func (s *Service) WithKeys(owners KeyOwner) *Service {
 }
 
 // CheckBase tells whether locations served at base ("http://localhost:8081") fit in a BR Code once the scheme is cut.
+// WithCertificates gives the simulated banks the certificates they sign their locations' payloads with.
+func (s *Service) WithCertificates(certs func(participant string) (*rsa.PrivateKey, [][]byte, error)) {
+	s.certs = certs
+}
+
 func CheckBase(base string) error {
 	_, host, found := strings.Cut(strings.TrimSuffix(base, "/"), "://")
 	if !found || host == "" {

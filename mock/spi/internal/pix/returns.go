@@ -72,16 +72,21 @@ func (p *Processor) handlePacs004(ctx context.Context, sender string, m spi.Mess
 			continue
 		}
 
-		existing, created, err := p.payments.CreatePayment(ctx, pay)
+		existing, created, refused, err := p.createPayment(ctx, pay)
 		if err != nil {
 			p.log.ErrorContext(ctx, "store return", "id", r.RtrID, "error", err)
+			continue
+		}
+		if refused != nil {
+			countRefused(ctx, KindReturn, refused.code)
+			p.sendRejection(ctx, sender, r.RtrID, r.OrgnlEndToEnd, refused.code, refused.detail)
 			continue
 		}
 		if !created {
 			p.resendOutcome(ctx, existing)
 			continue
 		}
-		body, err := iso.NewPacs004(SPIISPB, pay.PayeeISPB, newMsgID(), iso.FormatTime(p.now()), r).Marshal()
+		body, err := iso.NewPacs004(SPIISPB, p.participants.Direct(pay.PayeeISPB), newMsgID(), iso.FormatTime(p.now()), r).Marshal()
 		if err != nil {
 			p.log.ErrorContext(ctx, "encode pacs.004", "id", r.RtrID, "error", err)
 			continue
@@ -124,7 +129,7 @@ func (p *Processor) buildReturn(ctx context.Context, r iso.Return, sender string
 	switch {
 	case !ispbPattern.MatchString(remetente) || !ispbPattern.MatchString(destinatario):
 		return Payment{}, reject(reasonInvalidContent, "invalid participant ISPB")
-	case remetente != sender:
+	case p.participants.Direct(remetente) != sender:
 		return Payment{}, reject(reasonWrongAgent, "the participant that is debited is not the sender")
 	case !p.participants.Known(remetente):
 		return Payment{}, reject(reasonUnknownPayer, "sending participant is not registered")

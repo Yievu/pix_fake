@@ -603,7 +603,7 @@ func TestUnprocessable(t *testing.T) {
 	bodies := [][]byte{
 		[]byte("<not-iso/>"),
 		[]byte("not xml at all"),
-		[]byte(`<Envelope><AppHdr><MsgDefIdr>camt.060.spi.1.9</MsgDefIdr></AppHdr></Envelope>`),
+		[]byte(`<Envelope><AppHdr><MsgDefIdr>camt.014.spi.1.6</MsgDefIdr></AppHdr></Envelope>`),
 		[]byte(`<Envelope><AppHdr><MsgDefIdr>pacs.008.spi.1.16</MsgDefIdr></AppHdr><Document><x></Envelope>`),
 	}
 	ids, err := e.svc.Receive(context.Background(), wallet, bodies)
@@ -658,5 +658,34 @@ func TestAmountHelpers(t *testing.T) {
 		if _, ok := pix.ParseAmount(in); ok {
 			t.Errorf("ParseAmount(%q) should fail", in)
 		}
+	}
+}
+
+// Phase 7, D3: a status for a waiting payment counts only from the participant that receives it. Nobody else, the payer
+// included, can reject it or confirm it.
+func TestForgedStatusIsIgnored(t *testing.T) {
+	e := newEnv(t, nil)
+	e.sendOrder(order{sender: alfa, payee: wallet})
+	e.read(wallet)
+
+	const other = "99000003"
+	for _, sender := range []string{other, alfa} {
+		e.send(sender, statusFrom(t, sender, e2eA, iso.StatusRejected, "AC07"))
+		e.send(sender, statusFrom(t, sender, e2eA, iso.StatusAcceptedByReceiver, ""))
+		if p := e.payment(e2eA); p.Status == pix.StatusRejected || p.Status == pix.StatusSettled {
+			t.Fatalf("%s decided a payment it does not receive: %+v", sender, p)
+		}
+	}
+	if got := e.read(alfa); len(got) != 0 {
+		t.Fatalf("the payer was told %d things by forged statuses", len(got))
+	}
+	if got := e.read(wallet); len(got) != 0 {
+		t.Fatalf("the receiver was told %d things by forged statuses", len(got))
+	}
+
+	// the receiver's own answer still decides it
+	e.send(wallet, statusFrom(t, wallet, e2eA, iso.StatusAcceptedByReceiver, ""))
+	if p := e.payment(e2eA); p.Status != pix.StatusSettled {
+		t.Fatalf("payment = %+v", p)
 	}
 }

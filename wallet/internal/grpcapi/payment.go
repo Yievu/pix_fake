@@ -16,6 +16,7 @@ import (
 	"pixfake/wallet/internal/ledger"
 	"pixfake/wallet/internal/payment"
 	"pixfake/wallet/internal/pix"
+	"pixfake/wallet/internal/risk"
 )
 
 // Payments is what the API needs from the payment module.
@@ -25,6 +26,7 @@ type Payments interface {
 	StaticQRCode(ctx context.Context, in payment.StaticQRInput) (string, error)
 	Pay(ctx context.Context, in payment.PayInput) (payment.Payment, error)
 	Get(ctx context.Context, id string) (payment.Payment, error)
+	Receipt(ctx context.Context, paymentID string) (payment.Receipt, error)
 	List(ctx context.Context, in payment.ListInput) (payment.Page, error)
 	Return(ctx context.Context, in payment.ReturnInput) (payment.Payment, error)
 	Statement(ctx context.Context, in payment.StatementInput) (payment.Statement, error)
@@ -41,7 +43,8 @@ func (s *paymentService) ResolveKey(ctx context.Context, req *walletv1.ResolveKe
 	if err != nil {
 		return nil, paymentError("resolve key", err)
 	}
-	return &walletv1.ResolveKeyResponse{ResolutionId: r.ID, Payee: toProtoPayee(r.Payee), BookTransfer: r.BookTransfer}, nil
+	return &walletv1.ResolveKeyResponse{ResolutionId: r.ID, Payee: toProtoPayee(r.Payee), BookTransfer: r.BookTransfer,
+		Risk: toProtoRisk(r.Risk)}, nil
 }
 
 func (s *paymentService) ResolveQRCode(ctx context.Context, req *walletv1.ResolveQRCodeRequest) (*walletv1.ResolveQRCodeResponse, error) {
@@ -52,6 +55,7 @@ func (s *paymentService) ResolveQRCode(ctx context.Context, req *walletv1.Resolv
 	out := &walletv1.ResolveQRCodeResponse{
 		ResolutionId: r.ID, Payee: toProtoPayee(r.Payee), BookTransfer: r.BookTransfer, AmountCents: r.AmountCents,
 		TxId: r.TxID, Info: r.Info, PayerRequest: r.PayerRequest, AmountEditable: r.AmountCents == 0,
+		Risk: toProtoRisk(r.Risk),
 	}
 	if out.AmountEditable {
 		out.AmountCents = r.SuggestedCents
@@ -93,6 +97,7 @@ func (s *paymentService) CreateStaticQRCode(ctx context.Context, req *walletv1.C
 func (s *paymentService) CreatePayment(ctx context.Context, req *walletv1.CreatePaymentRequest) (*walletv1.CreatePaymentResponse, error) {
 	p, err := s.payments.Pay(ctx, payment.PayInput{
 		ResolutionID: req.GetResolutionId(), AmountCents: req.GetAmountCents(), Message: req.GetMessage(),
+		AcknowledgeRisk: req.GetAcknowledgeRisk(),
 	})
 	if err != nil {
 		return nil, paymentError("create payment", err)
@@ -162,8 +167,14 @@ func paymentError(op string, err error) error {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ledger.ErrInsufficientFunds):
 		return status.Error(codes.FailedPrecondition, "insufficient funds")
+	case errors.Is(err, ledger.ErrLimitExceeded):
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ledger.ErrAccountNotActive):
 		return status.Error(codes.FailedPrecondition, "account blocked or closed")
+	case errors.Is(err, payment.ErrRiskRefused):
+		return riskError(err, "RISK_REFUSED")
+	case errors.Is(err, payment.ErrRiskConfirmation):
+		return riskError(err, "RISK_CONFIRMATION_REQUIRED")
 	case errors.Is(err, pix.ErrRateLimited):
 		return status.Error(codes.ResourceExhausted, "dict rate limit, try again later")
 	case errors.Is(err, pix.ErrUnavailable):
@@ -200,6 +211,21 @@ func chargeUnavailable(err error) error {
 	return st.Err()
 }
 
+func riskError(err error, reason string) error {
+	st := status.New(codes.FailedPrecondition, err.Error())
+	if d, derr := st.WithDetails(&errdetails.ErrorInfo{Reason: reason, Domain: ErrorDomain}); derr == nil {
+		st = d
+	}
+	return st.Err()
+}
+
+func toProtoRisk(v risk.Verdict) *walletv1.Risk {
+	if v.Level == risk.Allow {
+		return nil
+	}
+	return &walletv1.Risk{Level: walletv1.RiskLevel(v.Level), Reasons: v.Reasons} // the levels have the same numbers
+}
+
 func toProtoPayee(p payment.Payee) *walletv1.Payee {
 	return &walletv1.Payee{
 		Name: p.Name, TaxId: p.TaxID, Participant: p.Participant, Branch: p.Branch,
@@ -231,6 +257,21 @@ func fromProtoStatus(s walletv1.PaymentStatus) payment.Status {
 		}
 	}
 	return "" // matches nothing
+}
+
+func (s *paymentService) GetReceipt(ctx context.Context, req *walletv1.GetReceiptRequest) (*walletv1.GetReceiptResponse, error) {
+	r, err := s.payments.Receipt(ctx, req.GetPaymentId())
+	if err != nil {
+		return nil, paymentError("get receipt", err)
+	}
+	party := func(p payment.Party) *walletv1.Party {
+		return &walletv1.Party{Name: p.Name, TaxId: p.TaxID, Participant: p.Participant}
+	}
+	shown := toProtoPayment(r.Payment)
+	if shown.GetCounterparty() != nil {
+		shown.Counterparty.TaxId = ""
+	}
+	return &walletv1.GetReceiptResponse{Payment: shown, Payer: party(r.Payer), Payee: party(r.Payee)}, nil
 }
 
 func toProtoPayment(p payment.Payment) *walletv1.Payment {

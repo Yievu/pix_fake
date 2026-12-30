@@ -12,6 +12,7 @@ import (
 
 	"pixfake/wallet/internal/customer"
 	"pixfake/wallet/internal/identity"
+	"pixfake/wallet/internal/platform/audit"
 )
 
 const ActorHeader = "x-customer-id"
@@ -31,9 +32,23 @@ var methodActions = map[string]customer.Action{
 	"/wallet.v1.AutomaticService/CancelCharge":          customer.Manage,
 	"/wallet.v1.AutomaticService/AcceptRecurrenceOffer": customer.Manage,
 	"/wallet.v1.ContestService/ListContests":            customer.Read,
+	"/wallet.v1.AccountService/GetLimits":               customer.Read,
+	"/wallet.v1.AccountService/SetLimits":               customer.Manage,
+	"/wallet.v1.ContactService/AddContact":              customer.Manage,
+	"/wallet.v1.ContactService/ListContacts":            customer.Read,
+	"/wallet.v1.ContactService/RemoveContact":           customer.Manage,
 	"/wallet.v1.KeyService/RegisterKey":                 customer.Manage,
 	"/wallet.v1.KeyService/ListKeys":                    customer.Read,
 	"/wallet.v1.KeyService/RemoveKey":                   customer.Manage,
+	"/wallet.v1.KeyService/ClaimKey":                    customer.Manage,
+	"/wallet.v1.KeyService/ListClaims":                  customer.Read,
+	"/wallet.v1.KeyService/ConfirmClaim":                customer.Manage,
+	"/wallet.v1.KeyService/CancelClaim":                 customer.Manage,
+	"/wallet.v1.KeyService/CompleteClaim":               customer.Manage,
+	"/wallet.v1.OpenFinanceService/CreateInitiation":    customer.Pay,
+	"/wallet.v1.OpenFinanceService/SubmitInitiation":    customer.Pay,
+	"/wallet.v1.OpenFinanceService/GetInitiation":       customer.Read,
+	"/wallet.v1.OpenFinanceService/ListInitiations":     customer.Read,
 	"/wallet.v1.PaymentService/ResolveKey":              customer.Read,
 	"/wallet.v1.PaymentService/ResolveQRCode":           customer.Read,
 	"/wallet.v1.PaymentService/CreateStaticQRCode":      customer.Manage,
@@ -82,6 +97,9 @@ var methodObjects = map[string]struct {
 	"/wallet.v1.PaymentService/GetPayment": {customer.Read, func(r any) (ObjectKind, string) {
 		return PaymentObject, r.(interface{ GetPaymentId() string }).GetPaymentId()
 	}},
+	"/wallet.v1.PaymentService/GetReceipt": {customer.Read, func(r any) (ObjectKind, string) {
+		return PaymentObject, r.(interface{ GetPaymentId() string }).GetPaymentId()
+	}},
 	"/wallet.v1.PaymentService/ReturnPayment": {customer.Pay, func(r any) (ObjectKind, string) {
 		return PaymentObject, r.(interface{ GetPaymentId() string }).GetPaymentId()
 	}},
@@ -114,6 +132,7 @@ func AuthorizationInterceptor(a Authorizer, owners Owners, require bool) grpc.Un
 			return next(ctx, req)
 		}
 		actor, operator, certified := actorOf(ctx)
+		ctx = audit.WithActor(ctx, actor)
 		if operator {
 			// An operator is allowed everywhere (phase 8); the call is logged with who made it.
 			slog.InfoContext(ctx, "operator call", "method", info.FullMethod, "operator", actor)

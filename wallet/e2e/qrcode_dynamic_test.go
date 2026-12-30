@@ -189,7 +189,7 @@ func (e env) removeAlfaCharge(t *testing.T, txID string) {
 // cobPayload reads a charge's location of the wallet, the way a payer's bank does, and checks its JWS.
 func (e env) cobPayload(t *testing.T, location string) pix.CobPayload {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx(t), http.MethodGet, "http://"+location, nil)
+	req, err := http.NewRequestWithContext(ctx(t), http.MethodGet, qrScheme()+"://"+location, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func (e env) cobPayload(t *testing.T, location string) pix.CobPayload {
 		t.Fatalf("location: status %d, %s", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
 	host, _, _ := strings.Cut(location, "/")
-	raw, err := jws.Verifier{Scheme: "http"}.Verify(ctx(t), string(token), host)
+	raw, err := jws.Verifier{Scheme: qrScheme()}.Verify(ctx(t), string(token), host)
 	if err != nil {
 		t.Fatalf("the location's JWS: %v", err)
 	}
@@ -522,16 +522,16 @@ func TestDynamicQRCodeRevised(t *testing.T) {
 	wantCode(t, "the amount before the revision", err, codes.InvalidArgument)
 }
 
-// A charge of Bruno expires one second after it was made.
+// A charge of Bruno that lasts an hour is refused after it.
 func TestDynamicQRCodeExpired(t *testing.T) {
 	e := needPixAPI(t)
 	txID := uniqueTxID("brunoexp")
 	var c walletCob
-	body := `{"calendario":{"expiracao":1},"valor":{"original":"1.00"},"chave":"` + brunoPhone + `"}`
+	body := `{"calendario":{"expiracao":3600},"valor":{"original":"1.00"},"chave":"` + brunoPhone + `"}`
 	if st := e.pixAPIDo(t, http.MethodPut, "/api/v2/cob/"+txID, seed.BrunoID, body, &c); st != http.StatusCreated {
 		t.Fatalf("PUT: status %d", st)
 	}
-	time.Sleep(2 * time.Second)
+	moveClock(t, 2*time.Hour)
 	_, err := e.payments.ResolveQRCode(ctx(t), &walletv1.ResolveQRCodeRequest{AccountId: seed.AnaID, Payload: c.PixCopiaECola})
 	wantCode(t, "an expired charge", err, codes.FailedPrecondition)
 }

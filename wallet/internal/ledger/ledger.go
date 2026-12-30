@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"errors"
+	"pixfake/wallet/internal/platform/clock"
 	"strings"
 	"time"
 
@@ -97,6 +98,8 @@ const (
 type Ledger struct {
 	pool    *pgxpool.Pool
 	holders Holders
+	policy  *LimitPolicy
+	now     func() time.Time
 }
 
 // New is a ledger that reads the holder of the accounts it returns from holders, and opens the holder of the accounts it makes.
@@ -150,8 +153,20 @@ func (l *Ledger) Account(ctx context.Context, accountID string) (Account, error)
 	return l.withHolder(ctx, a)
 }
 
+// NotActive lists the accounts that are blocked or closed, without their holders.
+func (l *Ledger) NotActive(ctx context.Context) ([]Account, error) {
+	rows, err := l.pool.Query(ctx, `SELECT id::text, branch, number, status FROM accounts WHERE status <> $1 ORDER BY branch, number`, Active)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (a Account, err error) {
+		return a, row.Scan(&a.ID, &a.Branch, &a.Number, &a.Status)
+	})
+}
+
 func (l *Ledger) SetStatus(ctx context.Context, accountID string, status AccountStatus) error {
-	tag, err := l.pool.Exec(ctx, `UPDATE accounts SET status = $2 WHERE id = $1`, strings.ToLower(accountID), status)
+	tag, err := l.pool.Exec(ctx, `UPDATE accounts SET status = $2,
+		closed_at = CASE WHEN $2 = 'CLOSED' THEN COALESCE(closed_at, $3) END WHERE id = $1`, strings.ToLower(accountID), status, clock.Now())
 	if isCode(err, "22P02") || (err == nil && tag.RowsAffected() == 0) {
 		return ErrAccountNotFound
 	}
@@ -216,11 +231,42 @@ type Movement struct {
 }
 
 // beforeID 0 means the newest.
-func (l *Ledger) Movements(ctx context.Context, accountID string, beforeID int64, limit int) ([]Movement, error) {
-	rows, err := l.pool.Query(ctx, `
-		SELECT id, kind, amount_cents, reference, created_at FROM ledger_entries
-		WHERE account_id = $1 AND kind IN ('CREDIT', 'DEBIT', 'SETTLE') AND ($2 = 0 OR id < $2)
-		ORDER BY id DESC LIMIT $3`, strings.ToLower(accountID), beforeID, limit)
+// MovementFilter narrows the movements; a zero field does not.
+type MovementFilter struct {
+	From, To time.Time // From included, To not
+	Kind     MovementKind
+}
+
+const movementsQuery = `
+	SELECT id, kind, amount_cents, reference, created_at FROM ledger_entries
+	WHERE account_id = $1 AND kind = ANY($4) AND ($2 = 0 OR id < $2)
+		AND created_at >= $5 AND created_at < $6
+	ORDER BY id DESC LIMIT $3`
+
+// movementsArgs keeps the date bounds always present, so that the index on them serves the query.
+func movementsArgs(accountID string, beforeID int64, limit int, filters []MovementFilter) []any {
+	var f MovementFilter
+	if len(filters) > 0 {
+		f = filters[0]
+	}
+	kinds := []string{string(kindCredit), "DEBIT", string(kindSettle)}
+	switch f.Kind {
+	case Credited:
+		kinds = kinds[:1]
+	case Debited:
+		kinds = kinds[1:]
+	}
+	if f.From.IsZero() {
+		f.From = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	if f.To.IsZero() {
+		f.To = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	return []any{strings.ToLower(accountID), beforeID, limit, kinds, f.From, f.To}
+}
+
+func (l *Ledger) Movements(ctx context.Context, accountID string, beforeID int64, limit int, filter ...MovementFilter) ([]Movement, error) {
+	rows, err := l.pool.Query(ctx, movementsQuery, movementsArgs(accountID, beforeID, limit, filter)...)
 	if err != nil {
 		return nil, mapAccountErr(err)
 	}
@@ -276,7 +322,7 @@ func (l *Ledger) Credit(ctx context.Context, accountID string, cents int64, refe
 }
 
 // Idempotent by reference: the same reference, account and amount returns the existing reservation.
-func (l *Ledger) Reserve(ctx context.Context, accountID string, cents int64, reference string) (Reservation, error) {
+func (l *Ledger) Reserve(ctx context.Context, accountID string, cents int64, reference string, spend ...Spend) (Reservation, error) {
 	if cents <= 0 {
 		return Reservation{}, ErrInvalidAmount
 	}
@@ -317,6 +363,11 @@ func (l *Ledger) Reserve(ctx context.Context, accountID string, cents int64, ref
 		if tag.RowsAffected() == 0 {
 			return notSpendable(ctx, tx, accountID) // rolls back the reservation row too
 		}
+		for _, sp := range spend {
+			if err := l.spend(ctx, tx, accountID, cents, reference, sp); err != nil {
+				return err
+			}
+		}
 		return addEntry(ctx, tx, accountID, kindReserve, cents, reference)
 	})
 	if err != nil {
@@ -326,7 +377,7 @@ func (l *Ledger) Reserve(ctx context.Context, accountID string, cents int64, ref
 }
 
 // Idempotent by reference.
-func (l *Ledger) Transfer(ctx context.Context, fromAccountID, toAccountID string, cents int64, reference string) error {
+func (l *Ledger) Transfer(ctx context.Context, fromAccountID, toAccountID string, cents int64, reference string, spend ...Spend) error {
 	if cents <= 0 {
 		return ErrInvalidAmount
 	}
@@ -354,6 +405,12 @@ func (l *Ledger) Transfer(ctx context.Context, fromAccountID, toAccountID string
 				return ErrReferenceConflict
 			}
 			return nil
+		}
+
+		for _, sp := range spend {
+			if err := l.spend(ctx, tx, from, cents, reference, sp); err != nil {
+				return err
+			}
 		}
 
 		// the condition is what stops two transfers spending the same money
@@ -571,6 +628,9 @@ func closeIn(ctx context.Context, tx pgx.Tx, reservationID string, to Reservatio
 
 	back := int64(0)
 	if to == Released {
+		if _, err := tx.Exec(ctx, `DELETE FROM limit_usage WHERE reference = $1`, reference); err != nil {
+			return err
+		}
 		back = cents
 	}
 	if _, err := tx.Exec(ctx, `

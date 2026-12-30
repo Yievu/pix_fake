@@ -15,6 +15,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,8 @@ type Charges interface {
 type Payments interface {
 	ReceivedPix(ctx context.Context, q payment.ReceivedQuery) ([]payment.Payment, int, error)
 	ReceivedByEndToEnd(ctx context.Context, accountID, endToEndID string) (payment.Payment, error)
+	ReturnsOf(ctx context.Context, originalIDs ...string) ([]payment.Payment, error)
+	Return(ctx context.Context, in payment.ReturnInput) (payment.Payment, error)
 }
 
 type Accounts interface {
@@ -75,6 +78,8 @@ type Server struct {
 	payments    Payments
 	accounts    Accounts
 	recurrences Recurrences
+	webhooks    Webhooks
+	locrec      Locations
 	jwks        []byte
 }
 
@@ -135,6 +140,21 @@ func (s *Server) Handler() http.Handler {
 	s.handle(mux, "DELETE /api/v2/loc/{id}/txid", "payloadlocation.write", s.unbindLoc)
 	s.handle(mux, "GET /api/v2/pix", "pix.read", s.listPix)
 	s.handle(mux, "GET /api/v2/pix/{e2eid}", "pix.read", s.getPix)
+	s.handle(mux, "GET /api/v2/pix/{e2eid}/devolucao/{id}", "pix.read", s.getDevolucao)
+	s.handle(mux, "PUT /api/v2/pix/{e2eid}/devolucao/{id}", "pix.write", s.putDevolucao)
+	if s.locrec != nil {
+		s.handle(mux, "POST /api/v2/locrec", "payloadlocationrec.write", s.postLocRec)
+		s.handle(mux, "GET /api/v2/locrec", "payloadlocationrec.read", s.listLocRec)
+		s.handle(mux, "GET /api/v2/locrec/{id}", "payloadlocationrec.read", s.getLocRec)
+		s.handle(mux, "DELETE /api/v2/locrec/{id}/idRec", "payloadlocationrec.write", s.unlinkLocRec)
+		mux.HandleFunc("GET /qr/v2/rec/{token}", s.recLocation)
+	}
+	if s.webhooks != nil {
+		s.handle(mux, "PUT /api/v2/webhook/{chave}", "webhook.write", s.putWebhook)
+		s.handle(mux, "GET /api/v2/webhook/{chave}", "webhook.read", s.getWebhook)
+		s.handle(mux, "DELETE /api/v2/webhook/{chave}", "webhook.write", s.deleteWebhook)
+		s.handle(mux, "GET /api/v2/webhook", "webhook.read", s.listWebhooks)
+	}
 	s.recurrenceRoutes(mux)
 	mux.HandleFunc("GET /qr/v2/cob/{token}", s.location)
 	mux.HandleFunc("GET /qr/v2/cobv/{token}", s.dueLocation)
@@ -317,6 +337,7 @@ type pixView struct {
 		CNPJ string `json:"cnpj,omitempty"`
 	} `json:"pagador,omitempty"`
 	ComponentesValor *componentesValor `json:"componentesValor,omitempty"`
+	Devolucoes       []devolucaoView   `json:"devolucoes,omitempty"`
 }
 
 // componentesValor splits the amount of a Pix Saque or Troco received (Pix.componentesValor of the API Pix).
@@ -556,7 +577,6 @@ func (s *Server) cobView(r *http.Request, c cob.Charge) (cobView, error) {
 	v.TxID, v.Revisao, v.Status, v.Devedor = c.TxID, c.Revision, c.Status, c.Debtor
 	if c.Location.ID != 0 {
 		l := s.locView(c.Location)
-		l.TxID = ""
 		v.Loc, v.Location = &l, l.Location
 	}
 	v.Valor.Original = cob.Amount(c.AmountCents)
@@ -730,7 +750,15 @@ func (p listParams) offset() int { return p.Paginacao.PaginaAtual * p.Paginacao.
 
 func (p *listParams) paginate(total int) {
 	p.Paginacao.QuantidadeTotalDeItens = total
-	p.Paginacao.QuantidadeDePaginas = int(math.Ceil(float64(total) / float64(p.Paginacao.ItensPorPagina)))
+	// an empty result is still one page: the specification gives the count a minimum of 1
+	p.Paginacao.QuantidadeDePaginas = max(1, int(math.Ceil(float64(total)/float64(p.Paginacao.ItensPorPagina))))
+}
+
+var filterFormats = map[string]*regexp.Regexp{
+	"cpf":   regexp.MustCompile(`^\d{11}$`),
+	"cnpj":  regexp.MustCompile(`^[0-9A-Z]{14}$`),
+	"txid":  regexp.MustCompile(`^[a-zA-Z0-9]{1,35}$`),
+	"idRec": regexp.MustCompile(`^[a-zA-Z0-9]{29}$`),
 }
 
 // parseRange reads inicio, fim and paginacao, or writes a problem of kind.
@@ -743,6 +771,13 @@ func parseRange(w http.ResponseWriter, q url.Values, kind string) (listParams, b
 		return p, false
 	}
 	p.Inicio, p.Fim = from, to
+	// the filters are echoed back in parametros, so only values of their format are taken
+	for name, format := range filterFormats {
+		if v := q.Get(name); v != "" && !format.MatchString(v) {
+			problem(w, http.StatusBadRequest, kind, "Consulta inválida.", name+" is not in its format")
+			return p, false
+		}
+	}
 	page, size := 0, 100
 	for name, dst := range map[string]*int{"paginacao.paginaAtual": &page, "paginacao.itensPorPagina": &size} {
 		if v := q.Get(name); v != "" {
@@ -827,9 +862,12 @@ func (s *Server) listPix(w http.ResponseWriter, r *http.Request, accountID strin
 	pp := &out.Parametros
 	pp.listParams, pp.TxID, pp.CPF, pp.CNPJ = p, q.Get("txid"), cpf, cnpj
 	pp.TxIDPresente, pp.DevolucaoPresente = txIDPresent, returnPresent
-	for _, got := range list {
-		out.Pix = append(out.Pix, toPix(got))
+	views, err := s.pixViews(r.Context(), list)
+	if err != nil {
+		internal(w, r, err)
+		return
 	}
+	out.Pix = append(out.Pix, views...)
 	write(w, http.StatusOK, out)
 }
 
@@ -841,7 +879,12 @@ func (s *Server) getPix(w http.ResponseWriter, r *http.Request, accountID string
 	case err != nil:
 		internal(w, r, err)
 	default:
-		write(w, http.StatusOK, toPix(p))
+		views, err := s.pixViews(r.Context(), []payment.Payment{p})
+		if err != nil {
+			internal(w, r, err)
+			return
+		}
+		write(w, http.StatusOK, views[0])
 	}
 }
 

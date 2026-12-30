@@ -4,12 +4,16 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"pixfake/wallet/internal/backoffice"
+	"pixfake/wallet/internal/locrec"
+	"pixfake/wallet/internal/webhook"
 	"strings"
 	"syscall"
 	"time"
@@ -20,16 +24,19 @@ import (
 	"pixfake/wallet/internal/automatic"
 	"pixfake/wallet/internal/channel"
 	"pixfake/wallet/internal/cob"
+	"pixfake/wallet/internal/contact"
 	"pixfake/wallet/internal/customer"
 	"pixfake/wallet/internal/grpcapi"
 	"pixfake/wallet/internal/identity"
 	"pixfake/wallet/internal/jws"
 	"pixfake/wallet/internal/med"
 	"pixfake/wallet/internal/oauth"
+	"pixfake/wallet/internal/openfinance"
 	"pixfake/wallet/internal/payment"
 	"pixfake/wallet/internal/pix"
 	"pixfake/wallet/internal/pixapi"
 	"pixfake/wallet/internal/pixkey"
+	"pixfake/wallet/internal/platform/clock"
 	"pixfake/wallet/internal/platform/config"
 	"pixfake/wallet/internal/platform/db"
 	"pixfake/wallet/internal/platform/telemetry"
@@ -71,6 +78,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer pool.Close()
+	if err := clock.Start(context.Background(), pool, cfg.ClockControl, cfg.ClockOffset); err != nil {
+		log.Error("clock", "err", err)
+		os.Exit(1)
+	}
 
 	lis, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
@@ -82,13 +93,25 @@ func main() {
 		slog.Error("listen", "addr", cfg.HTTPAddr, "api", "pix", "err", err)
 		os.Exit(1)
 	}
-	accounts := customer.Ledger(pool)
+	pkiOn := cfg.PKIMode == "on"
+	if pkiOn {
+		cfg.QRLocationScheme = "https"
+	}
+	accounts := customer.Ledger(pool).WithLimits(cfg.Limits)
 	dict := pix.NewDictClient(cfg.DictBaseURL, cfg.ISPB, clients.Dict...)
-	keys := pixkey.New(accounts, dict, pixkey.NewPostgres(pool), cfg.ISPB)
-	payments := payment.New(accounts, keys, dict, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB, clients.SPI...), payment.NewPostgres(pool), cfg.ISPB).WithCity(cfg.QRCity).
-		WithCharges(pix.NewLocationClient(cfg.QRLocationScheme)).WithMunicipality(cfg.PayerMunicipality).
+	keyStore := pixkey.NewPostgres(pool)
+	keys := pixkey.New(accounts, dict, keyStore, cfg.ISPB).WithClaims(dict, keyStore)
+	payments := payment.New(accounts, keys, dict, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB, clients.SPI...), payment.NewPostgres(pool), cfg.ISPB).WithRisk(cfg.Risk).WithCity(cfg.QRCity).
+		WithCharges(pix.NewLocationClient(cfg.QRLocationScheme, clients.Locations...)).WithMunicipality(cfg.PayerMunicipality).
 		WithWithdrawalLimits(cfg.WithdrawalDayLimitCents, cfg.WithdrawalNightLimitCents)
-	signer, err := newSigner(cfg.QRSigningKeyFile, cfg.QRLocationScheme+"://"+cfg.PublicHost+"/qr/v2/jwks")
+	jku := cfg.QRLocationScheme + "://" + cfg.PublicHost + "/qr/v2/jwks"
+	var signer *jws.Signer
+	var site *tls.Certificate
+	if pkiOn {
+		signer, site, err = siteIdentity(cfg, jku)
+	} else {
+		signer, err = newSigner(cfg.QRSigningKeyFile, jku)
+	}
 	if err != nil {
 		slog.Error("signing key", "file", cfg.QRSigningKeyFile, "err", err)
 		os.Exit(1)
@@ -101,7 +124,7 @@ func main() {
 	schedules := schedule.New(accounts, schedule.NewPostgres(pool)).WithAllowToday(cfg.ScheduleAllowToday)
 	auto := automatic.New(accounts, schedules, payments, pix.NewSPIClient(cfg.SPIBaseURL, cfg.ISPB, clients.SPI...),
 		automatic.NewPostgres(pool), cfg.ISPB).WithCity(cfg.PayerMunicipality).
-		WithLocations(pix.NewLocationClient(cfg.QRLocationScheme))
+		WithLocations(pix.NewLocationClient(cfg.QRLocationScheme, clients.Locations...))
 	payments.WithRecurrences(auto)
 	auto.WithReceiver(recurrences)
 	customers := customer.New(customer.NewPostgres(pool))
@@ -111,7 +134,14 @@ func main() {
 		os.Exit(1)
 	}
 	grpcOptions := []grpc.ServerOption{grpc.StatsHandler(otelgrpc.NewServerHandler())}
-	pixServer := pixapi.New(charges, payments, signer.JWKS()).WithAccounts(accounts).WithRecurrences(recurrences)
+	hookOptions, err := channel.WebhookOptions(cfg)
+	if err != nil {
+		slog.Error("webhook certificates", "err", err)
+		os.Exit(1)
+	}
+	pixServer := pixapi.New(charges, payments, signer.JWKS()).WithAccounts(accounts).WithRecurrences(recurrences).
+		WithWebhooks(webhook.New(webhook.NewPostgres(pool), keys, hookOptions)).
+		WithLocRec(locrec.New(locrec.NewPostgres(pool), automatic.NewPostgres(pool), charges, signer, cfg.PublicHost, cfg.QRCity, cfg.ISPB))
 	if cfg.ServerMTLS == "on" {
 		verifier, err := identity.NewVerifier(identity.Config{RootsFile: cfg.TLSRootsFile, CertFile: cfg.ServerCertFile, KeyFile: cfg.ServerKeyFile, Env: cfg.PKIEnv})
 		if err != nil {
@@ -127,11 +157,14 @@ func main() {
 	}
 	handler := pixServer.Handler()
 	var qrWeb *http.Server
-	if cfg.ServerMTLS == "on" {
+	if cfg.ServerMTLS == "on" || pkiOn {
 		qrLis, err := net.Listen("tcp", cfg.QRAddr)
 		if err != nil {
 			slog.Error("listen", "addr", cfg.QRAddr, "api", "qr", "err", err)
 			os.Exit(1)
+		}
+		if site != nil {
+			qrLis = tls.NewListener(qrLis, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{*site}})
 		}
 		qrWeb = &http.Server{Addr: cfg.QRAddr, Handler: onlyUnder(handler, "/qr/"), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
@@ -154,7 +187,38 @@ func main() {
 	srv := grpcapi.New(accounts, keys, payments, grpcOptions...)
 	grpcapi.RegisterContests(srv, contests)
 	grpcapi.RegisterSchedules(srv, schedules)
+	grpcapi.RegisterContacts(srv, contact.New(contact.NewPostgres(pool), cfg.MaxContacts))
 	grpcapi.RegisterAutomatic(srv, auto)
+	var holder openfinance.Holder
+	if cfg.OpenFinanceURL != "" {
+		holder = openfinance.NewClient(cfg.OpenFinanceURL, cfg.OpenFinanceToken, cfg.OpenFinanceCNPJ, openfinance.DefaultHTTP())
+	}
+	grpcapi.RegisterOpenFinance(srv, openfinance.New(accounts, keys, dict, holder, openfinance.NewPostgres(pool), cfg.ISPB))
+	if cfg.ClockControl {
+		grpcapi.RegisterClock(srv, func(ctx context.Context, d time.Duration) error { return clock.Save(ctx, pool, d) })
+	}
+
+	var ops *http.Server
+	if cfg.BackofficeOperators != "" {
+		operators, err := backoffice.Operators(cfg.BackofficeOperators)
+		if err != nil {
+			slog.Error("backoffice", "err", err)
+			os.Exit(1)
+		}
+		ops = &http.Server{Addr: cfg.BackofficeAddr, Handler: backoffice.New(contests, payments, accounts, operators).Handler(),
+			ReadHeaderTimeout: 5 * time.Second}
+		opsLis, err := net.Listen("tcp", cfg.BackofficeAddr)
+		if err != nil {
+			slog.Error("listen", "addr", cfg.BackofficeAddr, "api", "backoffice", "err", err)
+			os.Exit(1)
+		}
+		go func() {
+			slog.Info("listening", "addr", cfg.BackofficeAddr, "api", "backoffice")
+			if err := ops.Serve(opsLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("serve backoffice", "err", err)
+			}
+		}()
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -164,6 +228,9 @@ func main() {
 		shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = web.Shutdown(shut)
+		if ops != nil {
+			_ = ops.Shutdown(shut)
+		}
 		if qrWeb != nil {
 			_ = qrWeb.Shutdown(shut)
 		}
@@ -186,6 +253,36 @@ func newSigner(file, jku string) (*jws.Signer, error) {
 		return nil, err
 	}
 	return jws.NewSignerFromPEM(data, jku)
+}
+
+// siteIdentity loads what the wallet's QR code site needs with PKI on: its CERTQRC and the certificate, with its
+// chain, that signs the payloads. An ephemeral key has no certificate, so there is none here.
+func siteIdentity(cfg config.Config, jku string) (*jws.Signer, *tls.Certificate, error) {
+	if cfg.QRAddr == "" || cfg.QRCertFile == "" || cfg.QRKeyFile == "" || cfg.QRSignCertFile == "" || cfg.QRSignKeyFile == "" {
+		return nil, nil, errors.New("WALLET_QR_ADDR, WALLET_QR_CERT, WALLET_QR_KEY, WALLET_QR_SIGN_CERT and WALLET_QR_SIGN_KEY are required with WALLET_PKI_MODE=on")
+	}
+	site, err := tls.LoadX509KeyPair(cfg.QRCertFile, cfg.QRKeyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	pair, err := tls.LoadX509KeyPair(cfg.QRSignCertFile, cfg.QRSignKeyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	var chain []*x509.Certificate
+	for _, der := range pair.Certificate {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, nil, err
+		}
+		chain = append(chain, cert)
+	}
+	signer, err := newSigner(cfg.QRSignKeyFile, jku)
+	if err != nil {
+		return nil, nil, err
+	}
+	signer, err = signer.WithChain(chain)
+	return signer, &site, err
 }
 
 func flush(shutdown func(context.Context) error) {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"pixfake/wallet/internal/oauth"
+	"pixfake/wallet/internal/pixapi/contract"
 )
 
 const form = "Content-Type"
@@ -206,8 +207,17 @@ func TestEveryRouteAsksForTheScopeTheOpenAPIGivesIt(t *testing.T) {
 			spec[method+" "+path] = m[1]
 		}
 	}
-	s := New(nil, nil, nil).WithRecurrences(&fakeRecurrences{}) // registering needs no recurrence behind it
+	s := New(nil, nil, nil).WithRecurrences(&fakeRecurrences{}).WithWebhooks(noWebhooks{}).WithLocRec(noLocations{}) // registering needs nothing behind them
 	s.Handler()
+	served := map[string]bool{}
+	for _, r := range s.routes {
+		served[strings.Replace(r.Pattern, " /api/v2", " ", 1)] = true
+	}
+	for op := range spec {
+		if _, explained := contract.Unserved[op]; served[op] == explained {
+			t.Errorf("%s: a route and in contract.Unserved, or neither", op)
+		}
+	}
 	if len(s.routes) < 26 {
 		t.Fatalf("only %d routes registered", len(s.routes))
 	}
@@ -223,3 +233,6 @@ func TestEveryRouteAsksForTheScopeTheOpenAPIGivesIt(t *testing.T) {
 		}
 	}
 }
+
+type noWebhooks struct{ Webhooks }
+type noLocations struct{ Locations }

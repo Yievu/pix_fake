@@ -55,9 +55,11 @@ turns it off.
 
 | Service | Calls |
 |---------|-------|
-| `AccountService` | `GetBalance`, `GetStatement` |
-| `KeyService` | `RegisterKey`, `ListKeys`, `RemoveKey` |
-| `PaymentService` | `ResolveKey`, `ResolveQRCode`, `CreateStaticQRCode`, `CreatePayment`, `GetPayment`, `ListPayments`, `ReturnPayment` |
+| `AccountService` | `GetBalance`, `GetStatement`, `GetLimits`, `SetLimits` |
+| `KeyService` | `RegisterKey`, `ListKeys`, `RemoveKey`, `ClaimKey`, `ListClaims`, `ConfirmClaim`, `CancelClaim`, `CompleteClaim` |
+| `PaymentService` | `ResolveKey`, `ResolveQRCode`, `CreateStaticQRCode`, `CreatePayment`, `GetPayment`, `GetReceipt`, `ListPayments`, `ReturnPayment` |
+| `ContactService` | `AddContact`, `ListContacts`, `RemoveContact` |
+| `OpenFinanceService` | `CreateInitiation`, `SubmitInitiation`, `GetInitiation`, `ListInitiations` |
 | `ContestService` | `ContestPayment`, `GetContest`, `ListContests`, `CancelContest` |
 | `ScheduleService` | `SchedulePayment`, `ListScheduledPayments`, `GetScheduledPayment`, `CancelScheduledPayment` |
 | `AutomaticService` | `ListAuthorizations`, `GetAuthorization`, `AcceptAuthorization`, `RejectAuthorization`, `CancelAuthorization` |
@@ -96,6 +98,58 @@ Paying is two calls: `ResolveKey` (or `ResolveQRCode`) shows who owns the key, `
 
 **Worker jobs**, every 5 s: resend what the SPI didn't take, finish interrupted book transfers, send reports, release
 reservations no payment points to (after 10 min), and follow the MED.
+
+## Key claims
+
+`ClaimKey` asks for a key registered elsewhere (`PORTABILITY` of the customer's own key, or `OWNERSHIP` of a phone held
+by another person) and `CompleteClaim` registers it once the other side let it go. For a claim on one of the wallet's
+keys, the worker tells the DICT it was received and the customer answers with `ConfirmClaim` or `CancelClaim` (the DICT
+does not let the holder cancel an ownership claim). After the resolution deadline the worker does the donor's default: it
+confirms an ownership claim and cancels a portability. `ListClaims` reads the claims from the DICT.
+
+## Payer limits
+
+What an account sends is limited per transaction, per day and, to natural persons, at night; returns and refunds are
+not. `SetLimits` (or `cmd/accounts send-limit <id> DAILY=<cents>`) lowers at once and raises after
+`WALLET_LIMIT_INCREASE_DELAY`. Over a limit is `FAILED_PRECONDITION`. Rules and defaults: [docs/limits.md](docs/limits.md).
+
+## Repeating a call
+
+A client that did not get an answer can repeat any call that changes something; none makes a second effect.
+
+| Call | A repeated call |
+|------|-----------------|
+| `CreatePayment` | same payment: one per resolution (`TestPayIdempotent`) |
+| `ReturnPayment`, `SchedulePayment`, `ContestPayment`, `RegisterKey` | same result, by `request_id` (`TestReturnIdempotent`, `TestRegisterIdempotent`); other data is `ALREADY_EXISTS` |
+| `RemoveKey`, `CancelScheduledPayment`, `CancelContest` | same result: already gone or cancelled |
+| `ClaimKey` | same claim, found in the DICT when the wallet did not note it |
+| `ConfirmClaim`, `CancelClaim`, `CompleteClaim` | same result (idempotent in the DICT) |
+| `AcceptAuthorization`, `RejectAuthorization`, `CancelAuthorization`, `CancelCharge`, `AcceptRecurrenceOffer` | same result with the same data, the message to the receiver sent again; other data is `FAILED_PRECONDITION` |
+| `SetLimits` | same limits; a waiting increase keeps its date |
+| `CreateStaticQRCode` | stores nothing |
+
+`go run ./cmd/reports balance-check` fails when an account is negative, money is held with no payment in progress or a
+payment settled without a debit.
+
+## Statement, receipts and export
+
+`GetStatement` filters by period, direction and kind; a page token is only good with the same filters. `GetReceipt`
+describes a payment, with CPFs shown as `***.123.456-**` (the payee of a transfer inside the wallet has a statement
+entry but no receipt of its own). `go run ./cmd/reports statement <account> --from 2026-12-01 --to 2027-01-01` writes the
+statement as CSV, in reais, with cells that a spreadsheet would run escaped.
+
+## Payer risk
+
+Resolving a key brings the DICT's anti-fraud counters: a payee with a fraud marker is refused, and other signs warn or ask
+the payer to confirm ([rules and settings](docs/risk.md)).
+
+## Audit trail and logs
+
+Keys registered and removed, payments made, limits changed, contests opened and schedules created or cancelled are
+written to `audit_log` in the same transaction as the change, with who acted: `go run ./cmd/reports audit <account>`.
+Logs and spans are masked ([inventory](../docs/security/pii-inventory.md)).
+Personal data is anonymized after the periods of the [retention policy](../docs/security/data-retention.md), by an
+hourly job of the worker; `go run ./cmd/reports export-customer <customer>` writes a customer's own data as JSON.
 
 ## API Pix
 
@@ -149,7 +203,8 @@ curl --cert operator.pem --key operator.key --cacert root.pem -H "Authorization:
 
 A charge's location is `{WALLET_PUBLIC_HOST}/qr/v2/cob/{token}`, without the protocol, as the BR Code carries it. Payers
 read it over `WALLET_QR_LOCATION_SCHEME`. The payload is a compact JWS (RFC 7515) signed with RS256. Its header has `kid`
-and `jku` (`{WALLET_QR_LOCATION_SCHEME}://{WALLET_PUBLIC_HOST}/qr/v2/jwks`) and no `x5t`, as there are no certificates; the
+and `jku` (`{WALLET_QR_LOCATION_SCHEME}://{WALLET_PUBLIC_HOST}/qr/v2/jwks`) and no `x5t`. With `WALLET_PKI_MODE=on` the header also carries the signer's
+certificate chain (`x5c`), checked against the trusted roots. The
 verifier requires the `jku` on the location's host. The RSA key comes from `WALLET_QR_SIGNING_KEY_FILE`, and its `kid` is
 the key's RFC 7638 thumbprint, so every instance that loads the same file publishes the same `kid`. Without the file the
 API makes a 2048-bit key when it starts: a restart changes the key and its `kid`, and two instances behind one host would
@@ -190,7 +245,7 @@ Simplifications against the real API:
   [Pix Automático as the receiver's PSP](#pix-automático-as-the-receivers-psp).
 - `GET /cob` filters `status` as stored, with `CONCLUIDA` for a paid charge: a charge found `REMOVIDA_PELO_PSP` while it
   is listed appears under `status=ATIVA`, with its new status.
-- Plain HTTP locally, which is the default of `WALLET_QR_LOCATION_SCHEME`: the mocks serve plain HTTP. No certificates and no `x5t`. With `https` the location client also refuses to connect to a loopback, private, link-local, CGNAT or unspecified address; with `http` it reaches the mocks on the same machine.
+- With PKI off, plain HTTP locally (the default of `WALLET_QR_LOCATION_SCHEME`); with `WALLET_PKI_MODE=on` the locations are HTTPS. With `https` the location client also refuses to connect to a loopback, private, link-local, CGNAT or unspecified address; with `http` it reaches the mocks on the same machine.
 - `X-Account-Id` names the account on the API Pix and, with `WALLET_SERVER_MTLS=on`, a client certificate proves who asks and a bearer token (OAuth 2.0 client credentials, bound to that certificate) carries the scopes.
 - Customers and access (phase 27): the gRPC metadata `x-customer-id` says which customer a call acts as, and the module `customer` allows or refuses it by role (owner, delegate with a ceiling, read only). It proves nothing with mTLS off; with `WALLET_SERVER_MTLS=on` the actor is the client certificate's principal and the metadata is ignored. A call without an actor still works unless `WALLET_REQUIRE_ACTOR=true` (mTLS off). The eight RPCs that take no account (`CreatePayment`, `GetPayment`, `ReturnPayment`, `GetScheduledPayment`, `CancelScheduledPayment`, `ContestPayment`, `GetContest`, `CancelContest`) are checked through the account that owns the object.
 
@@ -200,6 +255,7 @@ Simplifications against the real API:
 | `WALLET_SERVER_MTLS` | `off` | `on` makes the gRPC API and the API Pix require a client certificate (purpose `cli`) of the simulated PKI and take the actor from it; needs the four settings below |
 | `WALLET_SERVER_CERT`, `WALLET_SERVER_KEY` | empty | the server certificate chain (a `qrc` certificate for the host the clients name, such as `wallet-h`) and its key; `make pki-wallet` issues them |
 | `WALLET_TLS_ROOTS` | empty | the root that signs the client certificates (and, for the DICT and SPI, their server certificates) |
+| `WALLET_PIA_CERT`, `WALLET_PIA_KEY` | empty | the wallet's `CERTPIA`: with `WALLET_PKI_MODE=on` every SPI message it sends is signed with it (required in that mode) |
 | `WALLET_PKI_ENV` | `t` | the environment letter the client certificates must carry (`t` test, `p` production) |
 | `WALLET_QR_ADDR` | empty | with mTLS on, where the public QR locations listen in plain HTTP (payers have no certificate); required then, and `WALLET_PUBLIC_HOST` points at it |
 | `WALLET_PUBLIC_HOST` | `localhost:9091` | the host payers reach the locations at; the BR Codes carry it |
@@ -328,6 +384,18 @@ Not done: the operational cost reimbursement between the facilitator and the pay
 |----------|---------|-|
 | `WALLET_WITHDRAWAL_DAY_LIMIT_CENTS` | `50000` | the most cash of a Pix Saque or Troco from 06:00 to 20:00 in Brasília (R$ 500, the regulation's ceiling) |
 | `WALLET_WITHDRAWAL_NIGHT_LIMIT_CENTS` | `10000` | from 20:00 to 06:00 (R$ 100) |
+
+## Devolutions, webhooks and recurrences by QR code
+
+- `PUT /api/v2/pix/{e2eid}/devolucao/{id}` returns money of a received Pix (`natureza` `ORIGINAL` or `RETIRADA`), with
+  `GET` for its status; devolutions show in `/pix`.
+- `PUT /api/v2/webhook/{chave}` registers where to be told of the Pix with a txid received by a key, and of their
+  devolutions: the worker posts to `{webhookUrl}/pix`, retrying 8 times with a doubling wait from 10 s. Only `https` to a
+  public address unless `WALLET_WEBHOOK_ALLOW_HTTP` or `WALLET_WEBHOOK_ALLOW_PRIVATE` is `true`; with
+  `WALLET_PKI_MODE=on` the call presents the wallet's channel certificate.
+- `POST /api/v2/locrec` makes a location; a recurrence with it (`loc` in `POST` or `PATCH /rec`) carries `dadosQR`, the
+  composite code of journey 2, and `GET /rec/{idRec}?txid=` that of journey 3 (a charge) or 4 (a charge with a due date).
+  The wallet does not take on the payer's side a composite code of its own customers.
 
 ## Pix Agendado
 
@@ -529,3 +597,36 @@ make coverage            # repo root: e2e and unit coverage, merged
 ```
 
 `WALLET_TEST_DICT_URL` and `WALLET_TEST_SPI_URL` also run the clients against the mocks of `make setup`.
+
+## Notifications (phase 17)
+
+With `WALLET_NOTIFICATION_URL` set, the worker tells the [notification mock](../mock/notification/README.md) of the
+users' Pix, contests and blocked money. Empty sends nothing, and the outbox still fills.
+
+## Open Finance payment initiation (phase 16)
+
+With `WALLET_OPENFINANCE_URL` set (the base of the holder's Payments API, up to `/open-banking/payments/v4`), a customer
+pays a Pix key from an account held at another institution, and the wallet is the initiator (PISP). The holder here is
+the [Open Finance mock](../mock/openfinance/README.md), which also lists how the security profile is simplified.
+
+1. `CreateInitiation`: the wallet resolves the key (its own accounts, the customer's included, or the DICT) and asks the
+   holder for a consent.
+2. The customer authorises it at the holder (the mock's control API).
+3. `SubmitInitiation`, confirming the amount: the wallet asks for the payment, with the `endToEndId` it used in the DICT.
+4. `GetInitiation` reads the status at the holder, until `ACSC` or `RJCT`. Nothing polls in the background.
+
+The wallet's ledger, limits and risk checks take no part: the money is the holder's. Repeating a call with the same
+`request_id` sends the holder the same request and idempotency key, which finishes an answer that was lost. Only
+accounts held with a CPF can initiate, only single immediate payments to a DICT key, and there is no cancelling.
+`WALLET_OPENFINANCE_TOKEN` and `WALLET_OPENFINANCE_CNPJ` are the initiator's identity.
+
+## Dynamic QR codes with `WALLET_PKI_MODE=on` (phase 32.10)
+
+Locations are read and served over HTTPS only. As a payer, the wallet requires the site's certificate to be of the
+simulated chain, without a wildcard and listed in the STA's `certqrc-h.zip` (`certqrc.zip` with `WALLET_STA_ENV=p`,
+read again every `WALLET_SITES_REFRESH`, 24h), and the JWS to carry an `x5c` of that chain whose key is the one at the
+`jku`. As a receiver it needs `WALLET_QR_ADDR`, its site certificate (`WALLET_QR_CERT`, `WALLET_QR_KEY`) and the pair
+that signs the payloads (`WALLET_QR_SIGN_CERT`, a chain file, and `WALLET_QR_SIGN_KEY`).
+
+`WALLET_QR_HOSTS` (`spi-h=127.0.0.1,...`) is for development only: it says where a host name is, and lets that host
+be on a local address.
